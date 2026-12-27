@@ -31,7 +31,10 @@ export interface RenderOverlayState {
     tileY: number;
     valid: boolean;
   } | null;
+  wallLinePreview?: Array<{ tileX: number; tileY: number; valid: boolean }> | null;
   attackMoveMode: boolean;
+  patrolMode?: boolean;
+  garrisonMode?: boolean;
   hoverWorld: { x: number; y: number } | null;
   mouseScreen: { x: number; y: number } | null;
 }
@@ -64,15 +67,9 @@ export class IsoRenderer {
       this.lastFog = snapshot.fog;
     }
 
-    // Smooth camera micro-shake decay (triggered by cannons & elephant stampedes!)
-    if (this.shakeIntensity > 0.05) {
-      cam.shakeX = (Math.random() - 0.5) * this.shakeIntensity * 2;
-      cam.shakeY = (Math.random() - 0.5) * this.shakeIntensity * 2;
-      this.shakeIntensity = Math.max(0, this.shakeIntensity - dtSec * 18);
-    } else {
-      cam.shakeX = 0;
-      cam.shakeY = 0;
-    }
+    // Keep camera completely steady during skirmishes (zero screen shake)
+    cam.shakeX = 0;
+    cam.shakeY = 0;
 
     const playersById = new Map<number, PlayerState>();
     for (const p of snapshot.players) playersById.set(p.id, p);

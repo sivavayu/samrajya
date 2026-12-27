@@ -422,8 +422,7 @@ export function generateMap(
       count: number;
       amount: number;
     }> = [
-      { kind: 'orchard', angleOffset: 0.0, dist: 6.2, count: 5, amount: 180 },
-      { kind: 'cattle', angleOffset: 0.9, dist: 6.0, count: 3, amount: 160 },
+      { kind: 'orchard', angleOffset: 0.0, dist: 6.2, count: 6, amount: 200 },
       { kind: 'gold_mine', angleOffset: 3.1, dist: 8.0, count: 4, amount: 750 },
       { kind: 'stone_quarry', angleOffset: 4.5, dist: 8.4, count: 4, amount: 650 },
     ];
@@ -472,17 +471,12 @@ export function generateMap(
     }
   }
 
-  // Neutral orchards/cattle groves
+  // Neutral wild fruit orchards (living sheep & deer herds provide dynamic animal food instead of static statues!)
   for (let c = 0; c < 6; c++) {
     const cx = rng.int(8, width - 9);
     const cy = rng.int(8, height - 9);
     for (let i = 0; i < 3; i++) {
-      tryAddResource(
-        c % 2 === 0 ? 'orchard' : 'cattle',
-        cx + rng.range(-1.5, 1.5),
-        cy + rng.range(-1.5, 1.5),
-        180,
-      );
+      tryAddResource('orchard', cx + rng.range(-1.5, 1.5), cy + rng.range(-1.5, 1.5), 180);
     }
   }
 
@@ -645,12 +639,18 @@ export function generateMap(
         trySpawnFauna('sheep', sx + rng.range(-1.2, 1.2), sy + rng.range(-1.2, 1.2));
       }
     }
-    // 1 Wild Chital Spotted Deer herd (3 deer) near the outskirts
+    // 2 Wild Chital Spotted Deer herds (4 + 3 deer) near the outskirts for dynamic bow/javelin hunting!
     const da = herdAng + Math.PI;
-    const dx = sp.x + Math.cos(da) * 13.5;
-    const dy = sp.y + Math.sin(da) * 13.5;
-    for (let i = 0; i < 3; i++) {
+    const dx = sp.x + Math.cos(da) * 11.5;
+    const dy = sp.y + Math.sin(da) * 11.5;
+    for (let i = 0; i < 4; i++) {
       trySpawnFauna('deer', dx + rng.range(-1.6, 1.6), dy + rng.range(-1.6, 1.6));
+    }
+    const da2 = herdAng + 0.9;
+    const dx2 = sp.x + Math.cos(da2) * 8.6;
+    const dy2 = sp.y + Math.sin(da2) * 8.6;
+    for (let i = 0; i < 3; i++) {
+      trySpawnFauna('deer', dx2 + rng.range(-1.4, 1.4), dy2 + rng.range(-1.4, 1.4));
     }
   });
 

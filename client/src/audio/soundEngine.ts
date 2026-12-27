@@ -22,6 +22,7 @@ export type SfxKind =
   | 'fire'
   | 'select_unit'
   | 'select_building'
+  | 'denied'
   | 'click';
 
 // Raga Bhupali / Desh scale frequencies in D (Hz): D4, E4, F#4, A4, B4, D5, E5, F#5
@@ -624,6 +625,29 @@ class SoundEngine {
       case 'fire': {
         // Agni-Nauka sizzling incendiary flame-thrower roar
         this.playFilteredNoise(ctx, master, t, 620, 1.5, 0.32, 0.36, 1380);
+        break;
+      }
+
+      case 'denied': {
+        // Unmistakable low double-buzz wooden thud when clicking a red/blocked building placement!
+        for (let b = 0; b < 2; b++) {
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          osc.type = 'sawtooth';
+          const lp = ctx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = 480;
+          const st = t + b * 0.105;
+          osc.frequency.setValueAtTime(b === 0 ? 185 : 142, st);
+          osc.frequency.exponentialRampToValueAtTime(b === 0 ? 150 : 112, st + 0.085);
+          g.gain.setValueAtTime(0.18, st);
+          g.gain.exponentialRampToValueAtTime(0.001, st + 0.095);
+          osc.connect(lp);
+          lp.connect(g);
+          g.connect(master);
+          osc.start(st);
+          osc.stop(st + 0.105);
+        }
         break;
       }
 

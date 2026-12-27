@@ -3,6 +3,7 @@ import {
   UNITS,
   type BuildingState,
   type BuildingTypeId,
+  type FormationType,
   type GameCommand,
   type GameSnapshot,
   type MapGrid,
@@ -29,6 +30,9 @@ export interface SelectionSnapshot {
   buildingId: number | null;
   buildMode: BuildingTypeId | null;
   attackMoveMode: boolean;
+  patrolMode: boolean;
+  garrisonMode: boolean;
+  formation: FormationType;
 }
 
 export interface InputCallbacks {
@@ -36,23 +40,31 @@ export interface InputCallbacks {
   onSelectionChange: (sel: SelectionSnapshot) => void;
   onOrderIndicator?: (kind: OrderIndicatorKind, x: number, y: number, targetEntityId?: number) => void;
   onToast?: (msg: string) => void;
+  onGridHotkey?: (key: string) => boolean;
+  onToggleTechTree?: () => void;
+  onToggleCodex?: () => void;
   projectToScreen?: (wx: number, wy: number, elev: number, cam: CameraState) => { x: number; y: number };
   unprojectToWorld?: (sx: number, sy: number, cam: CameraState) => { x: number; y: number };
 }
 
 /**
- * Full modern RTS input & camera controller:
+ * Full Age of Empires II:DE-Grade RTS Input & Camera Controller:
+ * - Drag-to-build continuous Durga Stone Wall lines (with live green/red per-tile ghosts + denied SFX)
  * - Drag-box select, Shift-select, double-click select same type
- * - Smart right-click context actions (move, gather, build/repair, attack, relic, trade, rally)
- * - Attack-Move (A), Stop (S), Hold (G), Citadel (H), Idle Villager (.), Tactical Ability (Q)
- * - Control Groups (Ctrl+1..9 assign, 1..9 recall, double-tap center camera)
- * - WASD / Arrow / Middle-drag / Edge panning + smooth Mouse-Wheel zoom
+ * - Smart right-click context actions (move, gather, hunt, herd, build/repair, attack, convert, garrison, relic, trade, rally)
+ * - Full AoE II:DE Grid Hotkeys (Q W E R / A S D F / Z X C V) + Global Hotkeys:
+ *   H (Rajadhani TC), . (Idle Kisan), , (Idle Military), Space (Last Alert), F5 (Tech Tree), F1 (Codex),
+ *   Z (Patrol), A (Attack-Move), T (Garrison), B (Town Bell), G/U (Ungarrison / Hold), Ctrl+1..9 Control Groups!
+ * - Arrow Keys / Middle-Drag / Edge Pan / Optional WASD Pan + smooth Mouse-Wheel zoom
  */
 export class RTSInputController {
   selectedUnitIds = new Set<number>();
   selectedBuildingId: number | null = null;
   buildMode: BuildingTypeId | null = null;
   attackMoveMode = false;
+  patrolMode = false;
+  garrisonMode = false;
+  selectedFormation: FormationType = 'line';
   dragBox: { x0: number; y0: number; x1: number; y1: number } | null = null;
   hoverWorld: { x: number; y: number } | null = null;
   hoveredUnitId: number | null = null;
@@ -60,15 +72,19 @@ export class RTSInputController {
   hoveredResourceId: number | null = null;
   mouseScreen: { x: number; y: number } | null = null;
   edgePanEnabled = false;
+  wasdPanEnabled = false; // Default false so full AoE II:DE Grid hotkeys (W/A/S/D) never hijack camera!
 
   private keysDown = new Set<string>();
   private controlGroups = new Map<number, number[]>();
   private lastGroupTap: { num: number; time: number } = { num: -1, time: 0 };
   private lastClickUnit: { id: number; time: number } = { id: -1, time: 0 };
   private idleVillagerCycleIdx = 0;
+  private idleMilitaryCycleIdx = 0;
+  private lastAlertPos: { x: number; y: number } | null = null;
 
   private isLeftDragging = false;
   private isMiddleDragging = false;
+  private wallDragStart: { tileX: number; tileY: number } | null = null;
   private dragStart = { x: 0, y: 0 };
   private lastMouse = { x: 0, y: 0 };
   private mousePos = { x: -1, y: -1 };
@@ -85,12 +101,15 @@ export class RTSInputController {
     this.bindEvents();
   }
 
+  setLastAlertPos(x: number, y: number): void {
+    this.lastAlertPos = { x, y };
+  }
+
   setGameData(map: MapGrid, snapshot: GameSnapshot, playerId: number): void {
     this.map = map;
     this.snapshot = snapshot;
     this.playerId = playerId;
 
-    // Prune dead units / destroyed building from selection
     const liveUnits = new Set(snapshot.units.map((u) => u.id));
     let changed = false;
     for (const id of Array.from(this.selectedUnitIds)) {
@@ -111,14 +130,57 @@ export class RTSInputController {
 
   setBuildMode(buildingType: BuildingTypeId | null): void {
     this.buildMode = buildingType;
+    this.wallDragStart = null;
     this.attackMoveMode = false;
+    this.patrolMode = false;
+    this.garrisonMode = false;
     this.emitSelection();
   }
 
   setAttackMoveMode(enabled: boolean): void {
     this.attackMoveMode = enabled;
-    if (enabled) this.buildMode = null;
+    if (enabled) {
+      this.buildMode = null;
+      this.wallDragStart = null;
+      this.patrolMode = false;
+      this.garrisonMode = false;
+    }
     this.emitSelection();
+  }
+
+  setPatrolMode(enabled: boolean): void {
+    this.patrolMode = enabled;
+    if (enabled) {
+      this.buildMode = null;
+      this.wallDragStart = null;
+      this.attackMoveMode = false;
+      this.garrisonMode = false;
+    }
+    this.emitSelection();
+  }
+
+  setGarrisonMode(enabled: boolean): void {
+    this.garrisonMode = enabled;
+    if (enabled) {
+      this.buildMode = null;
+      this.wallDragStart = null;
+      this.attackMoveMode = false;
+      this.patrolMode = false;
+    }
+    this.emitSelection();
+  }
+
+  setFormation(formation: FormationType): void {
+    this.selectedFormation = formation;
+    if (this.selectedUnitIds.size > 0) {
+      this.callbacks.onCommand({
+        type: 'set_formation',
+        unitIds: Array.from(this.selectedUnitIds),
+        formation,
+      });
+    }
+    this.emitSelection();
+    soundEngine.play('click');
   }
 
   selectUnits(ids: number[]): void {
@@ -162,6 +224,33 @@ export class RTSInputController {
     soundEngine.play('click');
   }
 
+  cycleIdleMilitary(): void {
+    if (!this.snapshot) return;
+    const idleMil = this.snapshot.units.filter((u) => {
+      if (u.ownerId !== this.playerId || u.order.type !== 'idle') return false;
+      const def = UNITS[u.type];
+      return !def.canGather && !def.canTrade && !def.isHerdable && !def.isHuntable;
+    });
+    if (idleMil.length === 0) {
+      this.callbacks.onToast?.('No idle military units.');
+      return;
+    }
+    const m = idleMil[this.idleMilitaryCycleIdx % idleMil.length];
+    this.idleMilitaryCycleIdx++;
+    this.cam.worldX = m.x;
+    this.cam.worldY = m.y;
+    this.selectUnits([m.id]);
+    soundEngine.play('select_unit');
+  }
+
+  jumpToLastAlert(): void {
+    if (!this.lastAlertPos || !this.map) return;
+    this.cam.worldX = this.lastAlertPos.x;
+    this.cam.worldY = this.lastAlertPos.y;
+    clampCamera(this.cam, this.map.width, this.map.height);
+    soundEngine.play('click');
+  }
+
   triggerSelectedAbility(): void {
     if (!this.snapshot || this.selectedUnitIds.size === 0) return;
     const selectedUnits = this.snapshot.units.filter(
@@ -177,16 +266,48 @@ export class RTSInputController {
     });
   }
 
+  /** Compute crisp cardinal L-shaped AoE wall tile line while dragging Durga Stone Walls! */
+  getWallLinePreview(): Array<{ tileX: number; tileY: number; valid: boolean }> | null {
+    if (this.buildMode !== 'wall' || !this.wallDragStart || !this.hoverWorld) return null;
+    const x0 = this.wallDragStart.tileX;
+    const y0 = this.wallDragStart.tileY;
+    const x1 = Math.floor(this.hoverWorld.x);
+    const y1 = Math.floor(this.hoverWorld.y);
+
+    const tiles: Array<{ tileX: number; tileY: number; valid: boolean }> = [];
+    const seen = new Set<string>();
+    const pushTile = (tx: number, ty: number) => {
+      const k = `${tx},${ty}`;
+      if (seen.has(k) || tiles.length >= 48) return;
+      seen.add(k);
+      tiles.push({ tileX: tx, tileY: ty, valid: this.canPlaceAt('wall', tx, ty) });
+    };
+
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const sx = dx >= 0 ? 1 : -1;
+    const sy = dy >= 0 ? 1 : -1;
+
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      for (let x = x0; x !== x1 + sx; x += sx) pushTile(x, y0);
+      for (let y = y0; y !== y1 + sy; y += sy) pushTile(x1, y);
+    } else {
+      for (let y = y0; y !== y1 + sy; y += sy) pushTile(x0, y);
+      for (let x = x0; x !== x1 + sx; x += sx) pushTile(x, y1);
+    }
+    return tiles;
+  }
+
   updateCamera(dtSec: number): void {
     if (!this.map) return;
     const panSpeed = (22 / this.cam.zoom) * dtSec;
     let dxScreen = 0;
     let dyScreen = 0;
 
-    if (this.keysDown.has('w') || this.keysDown.has('arrowup')) dyScreen -= 1;
-    if (this.keysDown.has('s') || this.keysDown.has('arrowdown')) dyScreen += 1;
-    if (this.keysDown.has('a') || this.keysDown.has('arrowleft')) dxScreen -= 1;
-    if (this.keysDown.has('d') || this.keysDown.has('arrowright')) dxScreen += 1;
+    if (this.keysDown.has('arrowup') || (this.wasdPanEnabled && this.keysDown.has('w'))) dyScreen -= 1;
+    if (this.keysDown.has('arrowdown') || (this.wasdPanEnabled && this.keysDown.has('s'))) dyScreen += 1;
+    if (this.keysDown.has('arrowleft') || (this.wasdPanEnabled && this.keysDown.has('a'))) dxScreen -= 1;
+    if (this.keysDown.has('arrowright') || (this.wasdPanEnabled && this.keysDown.has('d'))) dxScreen += 1;
 
     if (this.edgePanEnabled && this.mousePos.x >= 0) {
       const margin = 16;
@@ -197,7 +318,6 @@ export class RTSInputController {
     }
 
     if (dxScreen !== 0 || dyScreen !== 0) {
-      // Translate screen-space pan directions cleanly into isometric world coords
       this.cam.worldX += (dxScreen * 0.7 + dyScreen * 1.1) * panSpeed;
       this.cam.worldY += (-dxScreen * 0.7 + dyScreen * 1.1) * panSpeed;
       clampCamera(this.cam, this.map.width, this.map.height);
@@ -252,17 +372,25 @@ export class RTSInputController {
         return false;
       }
     }
+    // Check solid natural obstacles (standing trees, gold mines, stone quarries, orchards) so ghost turns RED over obstacles!
+    if (!def.isDock) {
+      for (const r of this.snapshot.resources) {
+        if (r.amount <= 0) continue;
+        if (r.kind === 'fish_shoal' || r.kind === 'shore_fish' || r.kind === 'carcass' || r.kind === 'relic') continue;
+        if (r.kind === 'teak_forest' && r.felled) continue;
+        if (
+          r.x >= tileX - 0.15 &&
+          r.x <= tileX + def.size + 0.15 &&
+          r.y >= tileY - 0.15 &&
+          r.y <= tileY + def.size + 0.15
+        ) {
+          return false;
+        }
+      }
+    }
     return true;
   }
 
-  /**
-   * Only allow highlighting / targeting resources when the current selection actually
-   * contains a unit capable of interacting with that resource:
-   * - Land resources (trees, bushes, mines, quarries, carcasses, cattle) -> Kisan villagers ONLY!
-   * - Fish shoals -> Machua Fishing Boats ONLY!
-   * - Sacred Relics -> Vaidya Healers ONLY!
-   * Army units will NEVER highlight or target resources on hover.
-   */
   private canSelectionInteractWithResource(res: ResourceNode): boolean {
     if (!this.snapshot || this.selectedUnitIds.size === 0) return false;
     for (const u of this.snapshot.units) {
@@ -271,7 +399,6 @@ export class RTSInputController {
       if (res.kind === 'fish_shoal') {
         if (def.isFishGatherer) return true;
       } else if (res.kind === 'shore_fish') {
-        // Authentic AoE II/IV: BOTH Kisan villagers on land AND Machua Fishing Boats can harvest Shore Fish!
         if (def.canGather) return true;
       } else if (res.kind === 'relic') {
         if (def.canPickupRelic) return true;
@@ -290,14 +417,11 @@ export class RTSInputController {
       if (u.ownerId !== this.playerId || !this.selectedUnitIds.has(u.id)) continue;
       const def = UNITS[u.type];
       if (def.domain === 'water' || def.isHerdable || def.isHuntable || def.canTrade) continue;
-      if (u.type === 'villager' || u.type === 'healer' || def.branch === 'padati' || def.branch === 'dhanurdhar') {
-        return true;
-      }
+      if (def.branch !== 'yantra') return true;
     }
     return false;
   }
 
-  /** Compute crisp Age of Empires context-sensitive cursor based on current selection & hovered target! */
   private updateContextCursor(): void {
     const next = this.computeContextCursor();
     if (this.canvas.dataset.cursor !== next) {
@@ -307,7 +431,8 @@ export class RTSInputController {
 
   private computeContextCursor(): RtsCursorKind {
     if (this.buildMode) return 'build';
-    if (this.attackMoveMode) return 'attack';
+    if (this.attackMoveMode || this.patrolMode) return 'attack';
+    if (this.garrisonMode) return 'garrison';
     if (!this.snapshot || this.selectedUnitIds.size === 0) return 'default';
 
     const ownedUnits = this.snapshot.units.filter(
@@ -321,13 +446,12 @@ export class RTSInputController {
     const hasVillager = ownedUnits.some((u) => UNITS[u.type].canGather && !UNITS[u.type].isFishGatherer);
     const hasHealer = ownedUnits.some((u) => UNITS[u.type].canHeal);
 
-    // 1. Hovered unit: enemy -> Attack Knife/Dagger, wounded ally + Vaidya -> Heal, sheep/deer + Kisan -> Gather!
     if (this.hoveredUnitId !== null) {
       const hu = this.snapshot.units.find((u) => u.id === this.hoveredUnitId);
       if (hu) {
         const hDef = UNITS[hu.type];
         if (hu.ownerId > 0 && !isAlly(hu.ownerId)) {
-          return 'attack';
+          return hasHealer && ownedUnits.every((u) => UNITS[u.type].canHeal) ? 'heal' : 'attack';
         }
         if ((hDef.isHerdable || hDef.isHuntable) && (hu.ownerId === 0 || isAlly(hu.ownerId)) && hasVillager) {
           return 'gather';
@@ -338,7 +462,6 @@ export class RTSInputController {
       }
     }
 
-    // 2. Hovered building: enemy -> Attack Dagger, friendly damaged/unbuilt -> Build, friendly Farm -> Gather, Rajadhani/Burj -> Garrison!
     if (this.hoveredBuildingId !== null) {
       const hb = this.snapshot.buildings.find((b) => b.id === this.hoveredBuildingId);
       if (hb) {
@@ -355,7 +478,6 @@ export class RTSInputController {
       }
     }
 
-    // 3. Hovered resource (already filtered by canSelectionInteractWithResource!)
     if (this.hoveredResourceId !== null) {
       const hr = this.snapshot.resources.find((r) => r.id === this.hoveredResourceId);
       if (hr) {
@@ -370,7 +492,6 @@ export class RTSInputController {
   }
 
   private emitSelection(): void {
-    // Immediately clear stale resource highlight if the new selection cannot gather it!
     if (this.hoveredResourceId !== null && this.snapshot) {
       const hr = this.snapshot.resources.find((r) => r.id === this.hoveredResourceId);
       if (!hr || !this.canSelectionInteractWithResource(hr)) {
@@ -382,6 +503,9 @@ export class RTSInputController {
       buildingId: this.selectedBuildingId,
       buildMode: this.buildMode,
       attackMoveMode: this.attackMoveMode,
+      patrolMode: this.patrolMode,
+      garrisonMode: this.garrisonMode,
+      formation: this.selectedFormation,
     });
     this.updateContextCursor();
   }
@@ -413,10 +537,14 @@ export class RTSInputController {
     if (e.button === 0) {
       const world = this.toWorld(sx, sy);
 
-      // Build placement click
+      // Build placement click OR Drag-to-Build continuous Durga Wall line!
       if (this.buildMode) {
         const tileX = Math.floor(world.x);
         const tileY = Math.floor(world.y);
+        if (this.buildMode === 'wall') {
+          this.wallDragStart = { tileX, tileY };
+          return;
+        }
         if (this.canPlaceAt(this.buildMode, tileX, tileY)) {
           const builders = this.getSelectedBuildersOrNearestVillager(tileX, tileY);
           this.callbacks.onCommand({
@@ -434,12 +562,49 @@ export class RTSInputController {
             this.emitSelection();
           }
         } else {
-          this.callbacks.onToast?.('Cannot place building there.');
+          soundEngine.play('denied');
+          this.callbacks.onToast?.('Cannot build here — blocked by obstacle or terrain.');
         }
         return;
       }
 
-      // Attack-Move click
+      // Garrison-mode click (Hotkey T + Click friendly Rajadhani / Burj!)
+      if (this.garrisonMode && this.selectedUnitIds.size > 0) {
+        const hb = this.pickBuildingAt(sx, sy);
+        if (hb && this.canAnySelectedUnitGarrisonIn(hb)) {
+          this.callbacks.onCommand({
+            type: 'garrison',
+            unitIds: Array.from(this.selectedUnitIds),
+            buildingId: hb.id,
+          });
+          this.callbacks.onOrderIndicator?.('rally', hb.tileX + hb.size * 0.5, hb.tileY + hb.size * 0.5, hb.id);
+          soundEngine.play('click');
+          this.garrisonMode = false;
+          this.emitSelection();
+        } else {
+          soundEngine.play('denied');
+          this.callbacks.onToast?.('Click a friendly Rajadhani Citadel or Burj Watchtower with open capacity.');
+        }
+        return;
+      }
+
+      // Patrol click (AoE II:DE Hotkey Z + Click!)
+      if (this.patrolMode && this.selectedUnitIds.size > 0) {
+        this.callbacks.onCommand({
+          type: 'patrol',
+          unitIds: Array.from(this.selectedUnitIds),
+          x: world.x,
+          y: world.y,
+          formation: this.selectedFormation,
+        });
+        this.callbacks.onOrderIndicator?.('attack_move', world.x, world.y);
+        this.patrolMode = false;
+        this.emitSelection();
+        soundEngine.play('move');
+        return;
+      }
+
+      // Attack-Move click (Hotkey A + Click)
       if (this.attackMoveMode && this.selectedUnitIds.size > 0) {
         this.callbacks.onCommand({
           type: 'move',
@@ -447,6 +612,7 @@ export class RTSInputController {
           x: world.x,
           y: world.y,
           attackMove: true,
+          formation: this.selectedFormation,
         });
         this.callbacks.onOrderIndicator?.('attack_move', world.x, world.y);
         this.attackMoveMode = false;
@@ -469,7 +635,7 @@ export class RTSInputController {
     this.mouseScreen = { x: sx, y: sy };
     this.hoverWorld = this.toWorld(sx, sy);
 
-    if (!this.isLeftDragging && !this.isMiddleDragging) {
+    if (!this.isLeftDragging && !this.isMiddleDragging && !this.wallDragStart) {
       const hu = this.pickUnitAt(sx, sy);
       this.hoveredUnitId = hu?.id ?? null;
       const hb = hu ? null : this.pickBuildingAt(sx, sy);
@@ -502,6 +668,33 @@ export class RTSInputController {
       this.isMiddleDragging = false;
       return;
     }
+
+    // Complete continuous Drag-to-Build Durga Stone Wall line!
+    if (e.button === 0 && this.wallDragStart && this.buildMode === 'wall') {
+      const preview = this.getWallLinePreview() ?? [];
+      const validTiles = preview.filter((t) => t.valid).map(({ tileX, tileY }) => ({ tileX, tileY }));
+      this.wallDragStart = null;
+      if (validTiles.length > 0) {
+        const builders = this.getSelectedBuildersOrNearestVillager(validTiles[0].tileX, validTiles[0].tileY);
+        this.callbacks.onCommand({
+          type: 'build_wall_line',
+          unitIds: builders,
+          buildingType: 'wall',
+          tiles: validTiles,
+        });
+        this.callbacks.onOrderIndicator?.('build', validTiles[0].tileX + 0.5, validTiles[0].tileY + 0.5);
+        soundEngine.play('build');
+        if (!e.shiftKey) {
+          this.buildMode = null;
+          this.emitSelection();
+        }
+      } else {
+        soundEngine.play('denied');
+        this.callbacks.onToast?.('Cannot build wall there — path blocked.');
+      }
+      return;
+    }
+
     if (e.button !== 0 || !this.isLeftDragging) return;
     this.isLeftDragging = false;
 
@@ -519,9 +712,12 @@ export class RTSInputController {
 
   private onContextMenu = (e: MouseEvent) => {
     e.preventDefault();
-    if (this.buildMode || this.attackMoveMode) {
+    if (this.buildMode || this.attackMoveMode || this.patrolMode || this.garrisonMode) {
       this.buildMode = null;
+      this.wallDragStart = null;
       this.attackMoveMode = false;
+      this.patrolMode = false;
+      this.garrisonMode = false;
       this.emitSelection();
       return;
     }
@@ -532,7 +728,7 @@ export class RTSInputController {
     const sy = e.clientY - rect.top;
     const world = this.toWorld(sx, sy);
 
-    // If a building is selected, right-click sets its rally point!
+    // Selected building -> set rally point!
     if (this.selectedBuildingId !== null && this.selectedUnitIds.size === 0) {
       const b = this.snapshot.buildings.find((bl) => bl.id === this.selectedBuildingId);
       if (b && b.ownerId === this.playerId) {
@@ -559,11 +755,10 @@ export class RTSInputController {
     const isAlly = (ownerId: number) =>
       this.snapshot!.players.find((p) => p.id === ownerId)?.team === myTeam;
 
-    // 1. Check unit under cursor
+    // 1. Unit under cursor
     const hitUnit = this.pickUnitAt(sx, sy);
     if (hitUnit) {
       const hitDef = UNITS[hitUnit.type];
-      // Herdable Sheep or Wild Deer + Kisan Villagers -> Herd/Slaughter & Butcher for fast Food!
       if (
         (hitDef.isHerdable || hitDef.isHuntable) &&
         (hitUnit.ownerId === 0 || isAlly(hitUnit.ownerId)) &&
@@ -578,13 +773,13 @@ export class RTSInputController {
         soundEngine.play('gather');
         return;
       }
-      // Friendly unit/sheep right-click with Scout/Army: if clicking neutral sheep, walk right onto it to claim the flock!
       if (hitDef.isHerdable && hitUnit.ownerId === 0) {
         this.callbacks.onCommand({
           type: 'move',
           unitIds,
           x: hitUnit.x,
           y: hitUnit.y,
+          formation: this.selectedFormation,
         });
         this.callbacks.onOrderIndicator?.('move', hitUnit.x, hitUnit.y, hitUnit.id);
         soundEngine.play('sheep');
@@ -598,7 +793,7 @@ export class RTSInputController {
           isBuilding: false,
         });
         this.callbacks.onOrderIndicator?.('attack_target', hitUnit.x, hitUnit.y, hitUnit.id);
-        soundEngine.play('sword');
+        soundEngine.play(ownedUnits.every((u) => UNITS[u.type].canHeal) ? 'bell' : 'sword');
         return;
       } else if (hitUnit.ownerId > 0 && ownedUnits.some((u) => UNITS[u.type].canHeal)) {
         this.callbacks.onCommand({
@@ -613,7 +808,7 @@ export class RTSInputController {
       }
     }
 
-    // 2. Check building under cursor
+    // 2. Building under cursor
     const hitBuilding = this.pickBuildingAt(sx, sy);
     if (hitBuilding) {
       const bcx = hitBuilding.tileX + hitBuilding.size * 0.5;
@@ -629,72 +824,46 @@ export class RTSInputController {
         soundEngine.play('sword');
         return;
       }
-      // Herding Sheep directly to ANY friendly Citadel / Granary / Building (just like AoE II!)
       if (ownedUnits.every((u) => UNITS[u.type].isHerdable)) {
         const destX = bcx + hitBuilding.size * 0.45 + 0.65;
         const destY = bcy + hitBuilding.size * 0.45 + 0.65;
-        this.callbacks.onCommand({
-          type: 'move',
-          unitIds,
-          x: destX,
-          y: destY,
-        });
+        this.callbacks.onCommand({ type: 'move', unitIds, x: destX, y: destY });
         this.callbacks.onOrderIndicator?.('move', destX, destY);
         soundEngine.play('sheep');
         return;
       }
-      // Friendly Farm -> gather
       if (BUILDINGS[hitBuilding.type].isFarm && hitBuilding.built && ownedUnits.some((u) => UNITS[u.type].canGather)) {
-        this.callbacks.onCommand({
-          type: 'gather',
-          unitIds,
-          farmBuildingId: hitBuilding.id,
-        });
+        this.callbacks.onCommand({ type: 'gather', unitIds, farmBuildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('gather', bcx, bcy, hitBuilding.id);
         soundEngine.play('gather');
         return;
       }
-      // Friendly damaged or unfinished building -> build / repair
       if ((!hitBuilding.built || hitBuilding.hp < hitBuilding.maxHp) && ownedUnits.some((u) => UNITS[u.type].canBuild)) {
-        this.callbacks.onCommand({
-          type: 'repair',
-          unitIds,
-          buildingId: hitBuilding.id,
-        });
+        this.callbacks.onCommand({ type: 'repair', unitIds, buildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('build', bcx, bcy, hitBuilding.id);
         soundEngine.play('build');
         return;
       }
-      // Friendly Bazaar/Rajadhani/Bandar Dock + Trade Cart/Trade Dhow -> set trade route
       if (
         (BUILDINGS[hitBuilding.type].isMarket ||
           hitBuilding.type === 'rajadhani' ||
           BUILDINGS[hitBuilding.type].isDock) &&
         ownedUnits.some((u) => UNITS[u.type].canTrade)
       ) {
-        this.callbacks.onCommand({
-          type: 'trade_route',
-          unitIds,
-          targetBuildingId: hitBuilding.id,
-        });
+        this.callbacks.onCommand({ type: 'trade_route', unitIds, targetBuildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('gather', bcx, bcy, hitBuilding.id);
         soundEngine.play('coin');
         return;
       }
-      // Friendly Rajadhani Town Center / Burj Watchtower with Garrison Capacity -> Garrison units inside!
       if (this.canAnySelectedUnitGarrisonIn(hitBuilding)) {
-        this.callbacks.onCommand({
-          type: 'garrison',
-          unitIds,
-          buildingId: hitBuilding.id,
-        });
+        this.callbacks.onCommand({ type: 'garrison', unitIds, buildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('rally', bcx, bcy, hitBuilding.id);
         soundEngine.play('click');
         return;
       }
     }
 
-    // 3. Check resource node / Relic under cursor (ONLY when selection can legally gather/pickup it!)
+    // 3. Resource node / Relic under cursor
     const hitRes = this.pickResourceAt(sx, sy);
     if (hitRes && this.canSelectionInteractWithResource(hitRes)) {
       if (hitRes.kind === 'relic') {
@@ -709,12 +878,13 @@ export class RTSInputController {
       return;
     }
 
-    // 4. Default smart right-click: move formation
+    // 4. Default smart right-click: move in active military formation!
     this.callbacks.onCommand({
       type: 'move',
       unitIds,
       x: world.x,
       y: world.y,
+      formation: this.selectedFormation,
     });
     this.callbacks.onOrderIndicator?.('move', world.x, world.y);
     soundEngine.play('move');
@@ -729,7 +899,6 @@ export class RTSInputController {
   };
 
   private onKeyDown = (e: KeyboardEvent) => {
-    // Ignore hotkeys when typing in an input / search / chat box
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -738,58 +907,43 @@ export class RTSInputController {
 
     if (k === 'escape') {
       this.buildMode = null;
+      this.wallDragStart = null;
       this.attackMoveMode = false;
+      this.patrolMode = false;
+      this.garrisonMode = false;
       this.emitSelection();
       return;
     }
 
-    if (k === 'h') {
+    if (k === 'f5') {
+      e.preventDefault();
+      this.callbacks.onToggleTechTree?.();
+      return;
+    }
+    if (k === 'f1') {
+      e.preventDefault();
+      this.callbacks.onToggleCodex?.();
+      return;
+    }
+    if (k === ' ' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      this.jumpToLastAlert();
+      return;
+    }
+    if (k === 'h' && !e.ctrlKey && !e.metaKey) {
       this.focusCitadel();
       return;
     }
-
     if (k === '.') {
       this.cycleIdleVillager();
       return;
     }
-
-    if (k === 'a' && this.selectedUnitIds.size > 0 && !e.ctrlKey && !e.metaKey) {
-      this.setAttackMoveMode(true);
+    if (k === ',') {
+      this.cycleIdleMilitary();
       return;
     }
 
-    if (k === 'q' && this.selectedUnitIds.size > 0) {
-      this.triggerSelectedAbility();
-      return;
-    }
-
-    if (k === 'b' && this.selectedBuildingId !== null && this.snapshot) {
-      const sb = this.snapshot.buildings.find((b) => b.id === this.selectedBuildingId && b.ownerId === this.playerId);
-      if (sb && sb.type === 'rajadhani' && sb.built) {
-        this.callbacks.onCommand({ type: 'ring_town_bell', buildingId: sb.id });
-        soundEngine.play('bell');
-        return;
-      }
-    }
-
-    if (k === 'u' && this.selectedBuildingId !== null && this.snapshot) {
-      const sb = this.snapshot.buildings.find((b) => b.id === this.selectedBuildingId && b.ownerId === this.playerId);
-      if (sb && sb.garrisonedCount > 0) {
-        this.callbacks.onCommand({ type: 'ungarrison', buildingId: sb.id });
-        soundEngine.play('click');
-        return;
-      }
-    }
-
-    if (k === 'g' && this.selectedUnitIds.size > 0) {
-      this.callbacks.onCommand({
-        type: 'stop',
-        unitIds: Array.from(this.selectedUnitIds),
-        hold: true,
-      });
-      return;
-    }
-
+    // Delete selected entity
     if (k === 'delete' || k === 'backspace') {
       if (this.selectedBuildingId !== null) {
         this.callbacks.onCommand({
@@ -831,6 +985,67 @@ export class RTSInputController {
           }
         }
       }
+      return;
+    }
+
+    // Route AoE II:DE Grid & Contextual Command Deck hotkeys (Q W E R / A S D F / Z X C V / T / B / G / U)!
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (this.callbacks.onGridHotkey?.(k)) {
+        return;
+      }
+    }
+
+    // Direct Building Garrison/Bell fallbacks when Rajadhani or Burj is selected
+    if (this.selectedBuildingId !== null && this.snapshot) {
+      const sb = this.snapshot.buildings.find((b) => b.id === this.selectedBuildingId && b.ownerId === this.playerId);
+      if (sb) {
+        if (k === 'b' && sb.type === 'rajadhani' && sb.built) {
+          this.callbacks.onCommand({ type: 'ring_town_bell', buildingId: sb.id });
+          soundEngine.play('bell');
+          return;
+        }
+        if ((k === 'u' || k === 'g') && sb.garrisonedCount > 0) {
+          this.callbacks.onCommand({ type: 'ungarrison', buildingId: sb.id });
+          soundEngine.play('click');
+          return;
+        }
+      }
+    }
+
+    // Direct Military/Unit fallbacks (AoE II:DE defaults: A Attack-Move, Z Patrol, T Garrison, F Hold, S Stop, Q Ability!)
+    if (this.selectedUnitIds.size > 0 && !e.ctrlKey && !e.metaKey) {
+      if (k === 'a') {
+        this.setAttackMoveMode(true);
+        return;
+      }
+      if (k === 'z') {
+        this.setPatrolMode(true);
+        return;
+      }
+      if (k === 't') {
+        this.setGarrisonMode(true);
+        return;
+      }
+      if (k === 'q') {
+        this.triggerSelectedAbility();
+        return;
+      }
+      if (k === 'f' || k === 'g') {
+        this.callbacks.onCommand({
+          type: 'stop',
+          unitIds: Array.from(this.selectedUnitIds),
+          hold: true,
+        });
+        return;
+      }
+      if (k === 's' && !this.wasdPanEnabled) {
+        this.callbacks.onCommand({
+          type: 'stop',
+          unitIds: Array.from(this.selectedUnitIds),
+          hold: false,
+        });
+        return;
+      }
     }
   };
 
@@ -858,7 +1073,6 @@ export class RTSInputController {
       }
     }
 
-    // Modern AoE QoL: if box contains military, prioritize military; otherwise villagers over sheep!
     const military = found.filter((u) => !UNITS[u.type].canGather && !UNITS[u.type].isHerdable);
     const workers = found.filter((u) => !UNITS[u.type].isHerdable);
     const chosen = military.length > 0 ? military : workers.length > 0 ? workers : found;
@@ -875,7 +1089,6 @@ export class RTSInputController {
     const unit = this.pickUnitAt(sx, sy);
     if (unit && unit.ownerId === this.playerId) {
       const now = performance.now();
-      // Double-click selects all visible owned units of the same type!
       if (this.lastClickUnit.id === unit.id && now - this.lastClickUnit.time < 380) {
         const sameType = this.snapshot.units.filter((u) => {
           if (u.ownerId !== this.playerId || u.type !== unit.type) return false;
@@ -982,7 +1195,6 @@ export class RTSInputController {
       .map((u) => u.id);
     if (selectedVils.length > 0) return selectedVils;
 
-    // Smart QoL fallback: auto-pick nearest idle or working villager
     let best: UnitState | null = null;
     let bestD = Infinity;
     for (const u of this.snapshot.units) {

@@ -323,8 +323,8 @@ export const BUILDINGS: Record<BuildingTypeId, BuildingDefinition> = {
   },
   mandir: {
     id: 'mandir',
-    name: 'Mandir / Madrasa',
-    subtitle: 'Sacred Sanctuary & Scholarly Hall',
+    name: 'Mandir (Monastery)',
+    subtitle: 'Temple Monastery & Reliquary',
     era: 2,
     cost: { food: 0, wood: 130, gold: 45, stone: 60 },
     buildTime: 34,
@@ -335,12 +335,12 @@ export const BUILDINGS: Record<BuildingTypeId, BuildingDefinition> = {
     vision: 8,
     popProvided: 0,
     trains: ['healer'],
-    researches: ['shoora_medicine', 'shilpa_masonry'],
+    researches: ['shoora_medicine', 'shilpa_masonry', 'dharma_devotion'],
     isTemple: true,
     category: 'civic',
-    hotkey: 'N',
+    hotkey: 'M',
     description:
-      'Houses sacred Relics (+1.8 Gold/s each), gently heals nearby friendly troops, trains Vaidya Scholars, and researches Masonry & Battlefield Medicine.',
+      'Monastery & sacred sanctuary. Houses Relics (+1.8 Gold/s each), gently heals nearby allies, trains Vaidya Monks (who heal, carry Relics & convert enemies), and researches Masonry, Medicine & Devotion.',
   },
   burj: {
     id: 'burj',
@@ -363,7 +363,7 @@ export const BUILDINGS: Record<BuildingTypeId, BuildingDefinition> = {
     category: 'defense',
     hotkey: 'W',
     description:
-      'Elevated stone bastion guarding passes and villages. Shelters up to 5 villagers or foot archers for extra arrow fire; Rajputs build cheaper, tougher Burjs.',
+      'Elevated stone bastion guarding passes and villages. Shelters up to 5 villagers or walking land troops for healing and extra arrow volleys; Rajputs build cheaper, tougher Burjs.',
   },
   wall: {
     id: 'wall',

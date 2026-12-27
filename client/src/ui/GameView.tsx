@@ -10,6 +10,7 @@ import {
   type BuildingTypeId,
   type EraNumber,
   type FogSnapshot,
+  type FormationType,
   type GameCommand,
   type GameSnapshot,
   type MapGrid,
@@ -43,8 +44,11 @@ interface GameViewProps {
   onCommand: (cmd: GameCommand) => void;
   onSendChat?: (text: string) => void;
   onOpenCodex: () => void;
+  onOpenTechTree: () => void;
   onExitToMenu: () => void;
 }
+
+const GRID_KEYS = ['Q', 'W', 'E', 'R', 'A', 'S', 'D', 'F', 'Z', 'X', 'C', 'V'] as const;
 
 export const GameView: React.FC<GameViewProps> = ({
   map,
@@ -56,6 +60,7 @@ export const GameView: React.FC<GameViewProps> = ({
   onCommand,
   onSendChat,
   onOpenCodex,
+  onOpenTechTree,
   onExitToMenu,
 }) => {
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -80,15 +85,24 @@ export const GameView: React.FC<GameViewProps> = ({
     buildingId: null,
     buildMode: null,
     attackMoveMode: false,
+    patrolMode: false,
+    garrisonMode: false,
+    formation: 'line',
   });
   const [buildTab, setBuildTab] = useState<'economy' | 'military' | 'defense' | 'civic'>('economy');
   const [muted, setMuted] = useState(soundEngine.isMuted());
   const [musicOn, setMusicOn] = useState(soundEngine.isMusicEnabled());
   const [edgePan, setEdgePan] = useState(false);
+  const [wasdPan, setWasdPan] = useState(false);
   const [toasts, setToasts] = useState<Array<{ id: number; text: string }>>([]);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [, setMinimapTick] = useState(0);
+  const gridHotkeyHandlerRef = useRef<(k: string) => boolean>(() => false);
+  const onOpenTechTreeRef = useRef(onOpenTechTree);
+  const onOpenCodexRef = useRef(onOpenCodex);
+  onOpenTechTreeRef.current = onOpenTechTree;
+  onOpenCodexRef.current = onOpenCodex;
 
   const addToast = (text: string) => {
     const id = Date.now() + Math.random();
@@ -132,6 +146,9 @@ export const GameView: React.FC<GameViewProps> = ({
           pan = Math.max(-0.85, Math.min(0.85, (dx - dy) * 0.06));
         }
         soundEngine.play(ev.sfx, pan);
+      }
+      if (ev.x !== undefined && ev.y !== undefined && (ev.kind === 'under_attack' || ev.kind === 'ability' || ev.kind === 'relic_captured')) {
+        controllerRef.current?.setLastAlertPos(ev.x, ev.y);
       }
       if (ev.message) addToast(ev.message);
     }
@@ -193,6 +210,9 @@ export const GameView: React.FC<GameViewProps> = ({
         else renderer2DRef.current.pushOrderIndicator(kind, x, y, targetId);
       },
       onToast: addToast,
+      onGridHotkey: (k) => gridHotkeyHandlerRef.current(k),
+      onToggleTechTree: () => onOpenTechTreeRef.current(),
+      onToggleCodex: () => onOpenCodexRef.current(),
       projectToScreen: engine3d ? engine3d.projectToScreen : undefined,
       unprojectToWorld: engine3d ? engine3d.unprojectToWorld : undefined,
     });
@@ -227,7 +247,10 @@ export const GameView: React.FC<GameViewProps> = ({
         hoveredResourceId: ctrl.hoveredResourceId,
         dragBox: ctrl.dragBox,
         buildPlacement,
+        wallLinePreview: ctrl.getWallLinePreview(),
         attackMoveMode: ctrl.attackMoveMode,
+        patrolMode: ctrl.patrolMode,
+        garrisonMode: ctrl.garrisonMode,
         hoverWorld: hover,
         mouseScreen: ctrl.mouseScreen,
       };
@@ -280,6 +303,16 @@ export const GameView: React.FC<GameViewProps> = ({
       snapshot.units.filter(
         (u) => u.ownerId === playerId && u.type === 'villager' && u.order.type === 'idle',
       ).length,
+    [snapshot.units, playerId],
+  );
+
+  const idleMilitaryCount = useMemo(
+    () =>
+      snapshot.units.filter((u) => {
+        if (u.ownerId !== playerId || u.order.type !== 'idle') return false;
+        const def = UNITS[u.type];
+        return !def.canGather && !def.canTrade && !def.isHerdable && !def.isHuntable;
+      }).length,
     [snapshot.units, playerId],
   );
 
@@ -377,6 +410,162 @@ export const GameView: React.FC<GameViewProps> = ({
     };
   };
 
+  // Bind live AoE II:DE Grid Hotkeys (Q W E R / A S D F / Z X C V / T / B / G) to the active command deck!
+  const visibleBuildItems = BUILDING_LIST.filter((b) => b.category === buildTab);
+  gridHotkeyHandlerRef.current = (k: string): boolean => {
+    if (wasdPan && (k === 'w' || k === 'a' || k === 's' || k === 'd')) return false;
+
+    // 1. Villager Build Deck (Z/X/C/V switch tabs, Q W E R A S D F pick building, T garrisons!)
+    if (hasSelectedVillager) {
+      if (k === 'z') {
+        setBuildTab('economy');
+        soundEngine.play('click');
+        return true;
+      }
+      if (k === 'x') {
+        setBuildTab('military');
+        soundEngine.play('click');
+        return true;
+      }
+      if (k === 'c') {
+        setBuildTab('defense');
+        soundEngine.play('click');
+        return true;
+      }
+      if (k === 'v') {
+        setBuildTab('civic');
+        soundEngine.play('click');
+        return true;
+      }
+      if (k === 't') {
+        controllerRef.current?.setGarrisonMode(true);
+        return true;
+      }
+      const idx = GRID_KEYS.slice(0, 8).findIndex((gk) => gk.toLowerCase() === k);
+      if (idx >= 0 && idx < visibleBuildItems.length) {
+        const b = visibleBuildItems[idx];
+        const locked = (me?.era ?? 1) < b.era;
+        const cost = getDiscountedBuildingCost(b.id);
+        if (locked || !canAfford(cost)) {
+          soundEngine.play('denied');
+          addToast(locked ? `${b.name} unlocks in Era ${b.era}.` : `Not enough resources for ${b.name}.`);
+          return true;
+        }
+        controllerRef.current?.setBuildMode(b.id);
+        soundEngine.play('click');
+        return true;
+      }
+      return false;
+    }
+
+    // 2. Military Command Deck (A Attack-Move, Z Patrol, S Stop, F Hold, T Garrison, Q Ability, W/E/R/D Formations!)
+    if (selectedUnits.length > 0 && !selectedUnits.every((u) => UNITS[u.type].isHerdable)) {
+      if (k === 'a') {
+        controllerRef.current?.setAttackMoveMode(true);
+        return true;
+      }
+      if (k === 'z') {
+        controllerRef.current?.setPatrolMode(true);
+        return true;
+      }
+      if (k === 't') {
+        controllerRef.current?.setGarrisonMode(true);
+        return true;
+      }
+      if (k === 'q' && activeAbility) {
+        controllerRef.current?.triggerSelectedAbility();
+        return true;
+      }
+      if (k === 'f' || k === 'g') {
+        onCommand({ type: 'stop', unitIds: selection.unitIds, hold: true });
+        return true;
+      }
+      if (k === 's') {
+        onCommand({ type: 'stop', unitIds: selection.unitIds });
+        return true;
+      }
+      if (k === 'w') {
+        controllerRef.current?.setFormation('line');
+        return true;
+      }
+      if (k === 'e') {
+        controllerRef.current?.setFormation('box');
+        return true;
+      }
+      if (k === 'r') {
+        controllerRef.current?.setFormation('staggered');
+        return true;
+      }
+      if (k === 'd') {
+        controllerRef.current?.setFormation('wedge');
+        return true;
+      }
+      return false;
+    }
+
+    // 3. Selected Production / Civic / Defense Building Deck (Q W E R A S D F Grid + B Bell + G/U Ungarrison!)
+    if (selectedBuilding && selectedUnits.length === 0 && selectedBuilding.ownerId === playerId && selectedBuilding.built) {
+      const b = selectedBuilding;
+      const bDef = BUILDINGS[b.type];
+      if (k === 'b' && b.type === 'rajadhani') {
+        onCommand({ type: 'ring_town_bell', buildingId: b.id });
+        soundEngine.play('bell');
+        return true;
+      }
+      if ((k === 'u' || k === 'g') && (bDef.garrisonCapacity ?? 0) > 0 && b.garrisonedCount > 0) {
+        onCommand({ type: 'ungarrison', buildingId: b.id });
+        soundEngine.play('click');
+        return true;
+      }
+
+      const actions: Array<() => void> = [];
+      for (const uid of bDef.trains ?? []) {
+        const uDef = UNITS[uid];
+        if (uDef.civOnly && uDef.civOnly !== me?.civ) continue;
+        actions.push(() => {
+          const locked = (me?.era ?? 1) < uDef.era;
+          const cost = getDiscountedUnitCost(uid);
+          if (locked || !canAfford(cost)) {
+            soundEngine.play('denied');
+            return;
+          }
+          onCommand({ type: 'train', buildingId: b.id, unitType: uid });
+        });
+      }
+      const nextEra = me && me.era < 4 ? ((me.era + 1) as EraNumber) : null;
+      if (bDef.canAdvanceEra && nextEra) {
+        actions.push(() => {
+          if (!canAfford(ERAS[nextEra].cost)) {
+            soundEngine.play('denied');
+            return;
+          }
+          onCommand({ type: 'advance_era', buildingId: b.id });
+        });
+      }
+      for (const tid of bDef.researches ?? []) {
+        if (me?.techs.includes(tid)) continue;
+        const tDef = TECHS[tid];
+        actions.push(() => {
+          const missingReq = tDef.requires && !me?.techs.includes(tDef.requires);
+          const locked = (me?.era ?? 1) < tDef.era || missingReq;
+          const cost = getDiscountedTechCost(tid);
+          if (locked || !canAfford(cost)) {
+            soundEngine.play('denied');
+            return;
+          }
+          onCommand({ type: 'research', buildingId: b.id, techId: tid });
+        });
+      }
+
+      const idx = GRID_KEYS.findIndex((gk) => gk.toLowerCase() === k);
+      if (idx >= 0 && idx < actions.length) {
+        actions[idx]();
+        return true;
+      }
+    }
+    return false;
+  };
+
   return (
     <div
       className={`game-viewport ${selection.attackMoveMode ? 'cursor-attack' : ''} ${
@@ -434,7 +623,8 @@ export const GameView: React.FC<GameViewProps> = ({
             {myCiv.name}
           </span>
           <span className="era-tag" title={`${ERAS[me?.era ?? 1].name} (${ERAS[me?.era ?? 1].period})`}>
-            {['I', 'II', 'III', 'IV'][(me?.era ?? 1) - 1]} · {ERAS[me?.era ?? 1].name.replace(' Era', '')}
+            Era {['I', 'II', 'III', 'IV'][(me?.era ?? 1) - 1]}
+            <span className="era-full-name"> · {ERAS[me?.era ?? 1].name.replace(' Era', '')}</span>
           </span>
           <span className="clock-tag">
             {fmtClock(snapshot.timeSec)} · {snapshot.pace === 'blitz' ? 'Blitz' : 'Classic'}
@@ -445,10 +635,17 @@ export const GameView: React.FC<GameViewProps> = ({
         <div className="hud-top-buttons">
           <button
             className={`hud-btn ${idleVillagerCount > 0 ? 'pulse-gold' : ''}`}
-            title="Cycle Idle Villager (Hotkey: .)"
+            title="Cycle Idle Kisan Villager (Hotkey: .)"
             onClick={() => controllerRef.current?.cycleIdleVillager()}
           >
-            Idle: {idleVillagerCount}
+            Idle:{idleVillagerCount}
+          </button>
+          <button
+            className={`hud-btn ${idleMilitaryCount > 0 ? 'active-green' : ''}`}
+            title="Cycle Idle Military Unit (Hotkey: ,)"
+            onClick={() => controllerRef.current?.cycleIdleMilitary()}
+          >
+            Army:{idleMilitaryCount}
           </button>
           <button
             className={`hud-btn ${me?.autoReseedFarms ? 'active-green' : ''}`}
@@ -457,7 +654,22 @@ export const GameView: React.FC<GameViewProps> = ({
               onCommand({ type: 'toggle_auto_reseed', enabled: !(me?.autoReseedFarms ?? true) })
             }
           >
-            Reseed: {me?.autoReseedFarms ? 'ON' : 'OFF'}
+            🌾{me?.autoReseedFarms ? 'ON' : 'OFF'}
+          </button>
+          <button
+            className={`hud-btn ${wasdPan ? 'active-green' : ''}`}
+            title={
+              wasdPan
+                ? 'WASD pans camera (click to switch to full AoE II:DE Grid Hotkeys)'
+                : 'Full AoE II:DE Grid Hotkeys active (Arrow keys / Middle-drag pan; click to enable WASD pan)'
+            }
+            onClick={() => {
+              const next = !wasdPan;
+              setWasdPan(next);
+              if (controllerRef.current) controllerRef.current.wasdPanEnabled = next;
+            }}
+          >
+            {wasdPan ? 'WASD' : 'AoE Keys'}
           </button>
           <button
             className={`hud-btn ${edgePan ? 'active-green' : ''}`}
@@ -492,7 +704,18 @@ export const GameView: React.FC<GameViewProps> = ({
           >
             {muted ? '🔇' : '🔊'}
           </button>
-          <button className="hud-btn" onClick={onOpenCodex}>
+          <button
+            className="hud-btn"
+            title="Open Civilization Tech Tree (Hotkey: F5)"
+            onClick={onOpenTechTree}
+          >
+            Tech Tree
+          </button>
+          <button
+            className="hud-btn"
+            title="Open Historical Codex (Hotkey: F1)"
+            onClick={onOpenCodex}
+          >
             Codex
           </button>
           {isMultiplayer && (
@@ -809,12 +1032,13 @@ export const GameView: React.FC<GameViewProps> = ({
 
           {selectedUnits.length === 0 && !selectedBuilding && (
             <div className="inspector-empty">
-              <strong>Controls Quick-Guide</strong>
+              <strong>AoE II:DE Controls &amp; Hotkeys</strong>
               <p className="tiny muted">
-                Drag-box to select · Double-click same type · Right-click to gather/garrison/build/attack ·{' '}
-                <strong>A</strong> Attack-Move · <strong>Q</strong> Ability · <strong>H</strong> Citadel ·{' '}
-                <strong>B</strong> Town Bell · <strong>U</strong> Ungarrison · <strong>.</strong> Idle Villager ·{' '}
-                <strong>WASD</strong> / Scroll Zoom
+                <strong>Q W E R / A S D F</strong> Build, Train &amp; Research Grid · <strong>Z</strong> Patrol ·{' '}
+                <strong>A</strong> Attack-Move · <strong>T</strong> Garrison · <strong>B</strong> Town Bell ·{' '}
+                <strong>G/U</strong> Ungarrison · <strong>H</strong> Citadel · <strong>.</strong> Idle Kisan ·{' '}
+                <strong>,</strong> Idle Army · <strong>Space</strong> Last Alert · <strong>F5</strong> Tech Tree ·{' '}
+                Drag-place Walls!
               </p>
             </div>
           )}
@@ -826,37 +1050,53 @@ export const GameView: React.FC<GameViewProps> = ({
           {hasSelectedVillager && (
             <div className="build-deck">
               <div className="deck-tabs">
-                {(['economy', 'military', 'defense', 'civic'] as const).map((cat) => (
+                {(
+                  [
+                    ['economy', 'Economy', 'Z'],
+                    ['military', 'Military', 'X'],
+                    ['defense', 'Defense', 'C'],
+                    ['civic', 'Civic', 'V'],
+                  ] as const
+                ).map(([cat, label, key]) => (
                   <button
                     key={cat}
                     className={`mini-tab ${buildTab === cat ? 'active' : ''}`}
                     onClick={() => setBuildTab(cat)}
                   >
-                    {cat[0].toUpperCase() + cat.slice(1)}
+                    {label} <span className="hotkey-inline">[{key}]</span>
                   </button>
                 ))}
+                <button
+                  className={`mini-tab ${selection.garrisonMode ? 'active' : ''}`}
+                  title="Garrison selected Kisans into a Rajadhani or Burj (Hotkey: T)"
+                  onClick={() => controllerRef.current?.setGarrisonMode(true)}
+                >
+                  Garrison <span className="hotkey-inline">[T]</span>
+                </button>
                 {selection.buildMode && (
                   <button
                     className="mini-tab danger"
                     onClick={() => controllerRef.current?.setBuildMode(null)}
                   >
-                    Cancel (Esc)
+                    Cancel [Esc]
                   </button>
                 )}
               </div>
               <div className="action-grid">
-                {BUILDING_LIST.filter((b) => b.category === buildTab).map((b) => {
+                {visibleBuildItems.map((b, idx) => {
                   const locked = (me?.era ?? 1) < b.era;
                   const cost = getDiscountedBuildingCost(b.id);
                   const affordable = canAfford(cost);
+                  const hk = GRID_KEYS[idx];
                   return (
                     <button
                       key={b.id}
                       className={`cmd-btn ${selection.buildMode === b.id ? 'selected' : ''}`}
                       disabled={locked || !affordable}
-                      title={`${b.name} (${b.subtitle}) — ${b.description}`}
+                      title={`${b.name} [${hk}] (${b.subtitle}) — ${b.description}${b.id === 'wall' ? ' (Click & Drag to build a continuous wall!)' : ''}`}
                       onClick={() => controllerRef.current?.setBuildMode(b.id)}
                     >
+                      {hk && <span className="hotkey-badge">{hk}</span>}
                       <span className="cmd-head">
                         <BuildingEmblem type={b.id} size={15} />
                         <span className="cmd-name">{b.name}</span>
@@ -910,18 +1150,50 @@ export const GameView: React.FC<GameViewProps> = ({
               </div>
             )}
 
-          {/* MILITARY ORDERS & ACTIVE TACTICAL ABILITY */}
+          {/* MILITARY ORDERS, FORMATIONS, PATROL, GARRISON & ACTIVE TACTICAL ABILITY */}
           {!hasSelectedVillager &&
             selectedUnits.length > 0 &&
             !selectedUnits.every((u) => UNITS[u.type].isHerdable) && (
             <div className="military-deck">
+              <div className="deck-tabs">
+                <span className="tiny muted" style={{ alignSelf: 'center', marginRight: 4 }}>
+                  Formation:
+                </span>
+                {(
+                  [
+                    ['line', 'Line', 'W'],
+                    ['box', 'Box', 'E'],
+                    ['staggered', 'Staggered', 'R'],
+                    ['wedge', 'Wedge', 'D'],
+                  ] as Array<[FormationType, string, string]>
+                ).map(([fId, label, key]) => (
+                  <button
+                    key={fId}
+                    className={`mini-tab ${selection.formation === fId ? 'active' : ''}`}
+                    title={`${label} Formation (Hotkey: ${key})`}
+                    onClick={() => controllerRef.current?.setFormation(fId)}
+                  >
+                    {label} <span className="hotkey-inline">[{key}]</span>
+                  </button>
+                ))}
+              </div>
               <div className="action-grid">
                 <button
                   className={`cmd-btn ${selection.attackMoveMode ? 'selected' : ''}`}
                   onClick={() => controllerRef.current?.setAttackMoveMode(true)}
                 >
-                  <span className="cmd-name">⚔ Attack-Move (A)</span>
+                  <span className="hotkey-badge">A</span>
+                  <span className="cmd-name">⚔ Attack-Move</span>
                   <span className="cmd-cost">Engage en route</span>
+                </button>
+                <button
+                  className={`cmd-btn ${selection.patrolMode ? 'selected' : ''}`}
+                  title="Patrol back and forth between current position and clicked point (Hotkey: Z)"
+                  onClick={() => controllerRef.current?.setPatrolMode(true)}
+                >
+                  <span className="hotkey-badge">Z</span>
+                  <span className="cmd-name">🔄 Patrol</span>
+                  <span className="cmd-cost">Guard route</span>
                 </button>
                 <button
                   className="cmd-btn"
@@ -929,15 +1201,26 @@ export const GameView: React.FC<GameViewProps> = ({
                     onCommand({ type: 'stop', unitIds: selection.unitIds, hold: true })
                   }
                 >
-                  <span className="cmd-name">🛡 Hold Ground (G)</span>
+                  <span className="hotkey-badge">F</span>
+                  <span className="cmd-name">🛡 Hold Ground</span>
                   <span className="cmd-cost">Stand firm</span>
                 </button>
                 <button
                   className="cmd-btn"
                   onClick={() => onCommand({ type: 'stop', unitIds: selection.unitIds })}
                 >
+                  <span className="hotkey-badge">S</span>
                   <span className="cmd-name">⏹ Stop</span>
                   <span className="cmd-cost">Cancel orders</span>
+                </button>
+                <button
+                  className={`cmd-btn ${selection.garrisonMode ? 'selected' : ''}`}
+                  title="Garrison selected land troops inside a friendly Rajadhani or Burj tower (Hotkey: T)"
+                  onClick={() => controllerRef.current?.setGarrisonMode(true)}
+                >
+                  <span className="hotkey-badge">T</span>
+                  <span className="cmd-name">🏰 Garrison</span>
+                  <span className="cmd-cost">Enter TC / Burj</span>
                 </button>
                 {activeAbility && (
                   <button
@@ -946,7 +1229,8 @@ export const GameView: React.FC<GameViewProps> = ({
                     title={activeAbility.description}
                     onClick={() => controllerRef.current?.triggerSelectedAbility()}
                   >
-                    <span className="cmd-name">★ {activeAbility.name} (Q)</span>
+                    <span className="hotkey-badge">Q</span>
+                    <span className="cmd-name">★ {activeAbility.name}</span>
                     <span className="cmd-cost">
                       {abilityReadyIn > 0 ? `Cooldown ${abilityReadyIn}s` : 'READY!'}
                     </span>
@@ -961,6 +1245,8 @@ export const GameView: React.FC<GameViewProps> = ({
             const b = selectedBuilding;
             const bDef = BUILDINGS[b.type];
             const nextEra = me && me.era < 4 ? ((me.era + 1) as EraNumber) : null;
+            let gridSlotIdx = 0;
+            const nextGridKey = () => GRID_KEYS[gridSlotIdx++] ?? '';
             return (
               <div className="building-deck">
                 <div className="action-grid">
@@ -970,16 +1256,18 @@ export const GameView: React.FC<GameViewProps> = ({
                     if (uDef.civOnly && uDef.civOnly !== me?.civ) return null;
                     const locked = (me?.era ?? 1) < uDef.era;
                     const cost = getDiscountedUnitCost(uid);
+                    const hk = nextGridKey();
                     return (
                       <button
                         key={uid}
                         className={`cmd-btn ${uDef.civOnly ? 'unique-btn' : ''}`}
                         disabled={locked || !canAfford(cost)}
-                        title={`${uDef.name} — ${uDef.description}`}
+                        title={`${uDef.name} [${hk}] — ${uDef.description}`}
                         onClick={() =>
                           onCommand({ type: 'train', buildingId: b.id, unitType: uid })
                         }
                       >
+                        {hk && <span className="hotkey-badge">{hk}</span>}
                         <span className="cmd-head">
                           <UnitEmblem type={uid} size={15} />
                           <span className="cmd-name">
@@ -989,6 +1277,52 @@ export const GameView: React.FC<GameViewProps> = ({
                         </span>
                         <span className="cmd-cost">
                           {locked ? `Era ${uDef.era}` : fmtCost(cost)}
+                        </span>
+                      </button>
+                    );
+                  })}
+
+                  {/* Advance Historical Era */}
+                  {bDef.canAdvanceEra && nextEra && (() => {
+                    const eDef = ERAS[nextEra];
+                    const hk = nextGridKey();
+                    return (
+                      <button
+                        className="cmd-btn era-btn"
+                        disabled={!canAfford(eDef.cost)}
+                        title={`${eDef.name} [${hk}] (${eDef.period}): ${eDef.unlocksSummary}`}
+                        onClick={() => onCommand({ type: 'advance_era', buildingId: b.id })}
+                      >
+                        {hk && <span className="hotkey-badge">{hk}</span>}
+                        <span className="cmd-name">👑 {eDef.name}</span>
+                        <span className="cmd-cost">{fmtCost(eDef.cost)}</span>
+                      </button>
+                    );
+                  })()}
+
+                  {/* Technologies */}
+                  {bDef.researches?.map((tid) => {
+                    const tDef = TECHS[tid];
+                    const done = me?.techs.includes(tid);
+                    if (done) return null;
+                    const missingReq = tDef.requires && !me?.techs.includes(tDef.requires);
+                    const locked = (me?.era ?? 1) < tDef.era || missingReq;
+                    const cost = getDiscountedTechCost(tid);
+                    const hk = nextGridKey();
+                    return (
+                      <button
+                        key={tid}
+                        className={`cmd-btn tech-btn`}
+                        disabled={locked || !canAfford(cost)}
+                        title={`${tDef.name} [${hk}]: ${tDef.shortEffect} — ${tDef.description}`}
+                        onClick={() =>
+                          onCommand({ type: 'research', buildingId: b.id, techId: tid })
+                        }
+                      >
+                        {hk && <span className="hotkey-badge">{hk}</span>}
+                        <span className="cmd-name">⚙ {tDef.name}</span>
+                        <span className="cmd-cost">
+                          {locked ? `Era ${tDef.era}` : fmtCost(cost)}
                         </span>
                       </button>
                     );
@@ -1008,8 +1342,9 @@ export const GameView: React.FC<GameViewProps> = ({
                         soundEngine.play('bell');
                       }}
                     >
+                      <span className="hotkey-badge">B</span>
                       <span className="cmd-name">
-                        {b.townBellActive ? '🔓 Back to Work (B)' : '🔔 Ring Town Bell (B)'}
+                        {b.townBellActive ? '🔓 Back to Work' : '🔔 Town Bell'}
                       </span>
                       <span className="cmd-cost">
                         {b.townBellActive ? 'Return sheltered Kisans' : 'Shelter nearby villagers'}
@@ -1021,60 +1356,19 @@ export const GameView: React.FC<GameViewProps> = ({
                     <button
                       className="cmd-btn"
                       disabled={b.garrisonedCount === 0}
-                      title="Ungarrison all sheltered villagers and foot soldiers (Hotkey: U)"
+                      title="Ungarrison all sheltered units (Hotkeys: G or U)"
                       onClick={() => {
                         onCommand({ type: 'ungarrison', buildingId: b.id });
                         soundEngine.play('click');
                       }}
                     >
-                      <span className="cmd-name">🚪 Ungarrison All (U)</span>
+                      <span className="hotkey-badge">G</span>
+                      <span className="cmd-name">🚪 Ungarrison All</span>
                       <span className="cmd-cost">
                         {b.garrisonedCount} / {bDef.garrisonCapacity} inside
                       </span>
                     </button>
                   )}
-
-                  {/* Advance Historical Era */}
-                  {bDef.canAdvanceEra && nextEra && (() => {
-                    const eDef = ERAS[nextEra];
-                    return (
-                      <button
-                        className="cmd-btn era-btn"
-                        disabled={!canAfford(eDef.cost)}
-                        title={`${eDef.name} (${eDef.period}): ${eDef.unlocksSummary}`}
-                        onClick={() => onCommand({ type: 'advance_era', buildingId: b.id })}
-                      >
-                        <span className="cmd-name">👑 {eDef.name}</span>
-                        <span className="cmd-cost">{fmtCost(eDef.cost)}</span>
-                      </button>
-                    );
-                  })()}
-
-                  {/* Technologies */}
-                  {bDef.researches?.map((tid) => {
-                    const tDef = TECHS[tid];
-                    const done = me?.techs.includes(tid);
-                    if (done) return null;
-                    const missingReq = tDef.requires && !me?.techs.includes(tDef.requires);
-                    const locked = (me?.era ?? 1) < tDef.era || missingReq;
-                    const cost = getDiscountedTechCost(tid);
-                    return (
-                      <button
-                        key={tid}
-                        className="cmd-btn tech-btn"
-                        disabled={locked || !canAfford(cost)}
-                        title={`${tDef.name}: ${tDef.shortEffect} — ${tDef.description}`}
-                        onClick={() =>
-                          onCommand({ type: 'research', buildingId: b.id, techId: tid })
-                        }
-                      >
-                        <span className="cmd-name">⚙ {tDef.name}</span>
-                        <span className="cmd-cost">
-                          {locked ? `Era ${tDef.era}` : fmtCost(cost)}
-                        </span>
-                      </button>
-                    );
-                  })}
 
                   {/* Bazaar Trade Controls */}
                   {bDef.isMarket &&

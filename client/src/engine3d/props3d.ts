@@ -687,12 +687,61 @@ export class Props3DManager {
         root.add(zG);
       }
     } else if (r.kind === 'carcass') {
-      // Harvestable Butchered Carcass
-      const meatMat = new THREE.MeshStandardMaterial({ color: stage === 0 ? '#dfd6c2' : '#9c362e', roughness: 0.78 });
-      const m = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), meatMat);
-      m.scale.set(1.25, 0.42, 0.88);
-      m.position.y = 0.08;
-      root.add(m);
+      // Sculpted 3D Fallen Animal Carcass (Chital Spotted Deer with Antlers OR Fallen Woolly Goshala Sheep!)
+      const isDeer = r.sourceAnimal === 'deer';
+      const hideCol = stage === 2 ? '#8f3028' : isDeer ? '#b8763e' : '#e4dcc8';
+      const hideMat = new THREE.MeshStandardMaterial({ color: hideCol, roughness: 0.82 });
+      const legMat = new THREE.MeshStandardMaterial({ color: isDeer ? '#7a4b25' : '#3a3028', roughness: 0.86 });
+      const cg = new THREE.Group();
+      cg.rotation.y = v1 * Math.PI * 2;
+
+      // Subtle crimson hunting ground mark beneath freshly downed carcass
+      const stain = new THREE.Mesh(
+        new THREE.CircleGeometry(0.28, 10).rotateX(-Math.PI * 0.5),
+        new THREE.MeshBasicMaterial({ color: '#6b120e', transparent: true, opacity: 0.42, depthWrite: false }),
+      );
+      stain.position.y = 0.015;
+      cg.add(stain);
+
+      // Animal body lying naturally on its side!
+      const body = new THREE.Mesh(new THREE.SphereGeometry(isDeer ? 0.22 : 0.21, 10, 8), hideMat);
+      body.scale.set(1.48, 0.54, 0.92);
+      body.position.set(0, 0.11, 0);
+      body.castShadow = true;
+      cg.add(body);
+
+      const head = new THREE.Mesh(new THREE.SphereGeometry(isDeer ? 0.085 : 0.095, 8, 7), isDeer ? hideMat : legMat);
+      head.scale.set(1.35, 0.78, 0.88);
+      head.position.set(0.34, 0.09, 0.06);
+      cg.add(head);
+
+      // Tucked fallen legs extended slightly to one side
+      for (let l = 0; l < 4; l++) {
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.015, isDeer ? 0.28 : 0.20, 6), legMat);
+        leg.rotation.x = Math.PI * 0.45;
+        leg.rotation.z = (l < 2 ? 0.25 : -0.25);
+        leg.position.set(l < 2 ? 0.16 : -0.16, 0.04, 0.18 + (l % 2) * 0.05);
+        cg.add(leg);
+      }
+
+      if (isDeer && stage < 2) {
+        // White spotted Chital coat marks + graceful branched antlers resting on the grass!
+        const spotMat = new THREE.MeshStandardMaterial({ color: '#f5e8cf', roughness: 0.78 });
+        for (let s = 0; s < 5; s++) {
+          const sp = new THREE.Mesh(new THREE.SphereGeometry(0.026, 6, 5), spotMat);
+          sp.position.set(-0.14 + s * 0.075, 0.21, (s % 2 === 0 ? 0.06 : -0.05));
+          cg.add(sp);
+        }
+        const antlerMat = new THREE.MeshStandardMaterial({ color: '#cbb997', roughness: 0.72 });
+        for (const side of [-1, 1]) {
+          const ant = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.014, 0.24, 5), antlerMat);
+          ant.rotation.z = 0.95;
+          ant.rotation.y = side * 0.45;
+          ant.position.set(0.36, 0.14, 0.06 + side * 0.08);
+          cg.add(ant);
+        }
+      }
+      root.add(cg);
     } else if (r.kind === 'relic') {
       // === RADIANT GOLDEN SACRED TEMPLE RELIC ===
       const ped = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.24, 0.55), this.graniteMat);

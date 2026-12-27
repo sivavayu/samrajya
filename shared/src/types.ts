@@ -48,6 +48,7 @@ export type ScenarioId =
 
 export type GamePace = 'classic' | 'blitz';
 export type AIDifficulty = 'easy' | 'medium' | 'hard';
+export type FormationType = 'line' | 'box' | 'staggered' | 'wedge';
 
 export type TerrainType =
   | 'grass'
@@ -135,6 +136,7 @@ export type TechId =
   | 'ayyavole_guilds'
   | 'shilpa_masonry'
   | 'shoora_medicine'
+  | 'dharma_devotion'
   | 'saltpeter_corning'
   | 'araba_doctrine';
 
@@ -192,6 +194,7 @@ export interface UnitOrder {
     | 'idle'
     | 'move'
     | 'attack_move'
+    | 'patrol'
     | 'attack_unit'
     | 'attack_building'
     | 'gather'
@@ -200,6 +203,7 @@ export interface UnitOrder {
     | 'repair'
     | 'trade'
     | 'heal'
+    | 'convert'
     | 'hold'
     | 'pickup_relic'
     | 'garrison';
@@ -207,6 +211,12 @@ export interface UnitOrder {
   targetY?: number;
   targetId?: number;
   secondaryBuildingId?: number; // trade route home/target
+  patrolFromX?: number;
+  patrolFromY?: number;
+  patrolToX?: number;
+  patrolToY?: number;
+  patrolLeg?: 0 | 1;
+  formation?: FormationType;
 }
 
 export interface UnitState {
@@ -241,6 +251,10 @@ export interface UnitState {
   gatherKind?: ResourceNodeKind | 'farm';
   garrisonedInBuildingId?: number;
   savedOrderBeforeBell?: UnitOrder;
+  fleeUntil?: number;
+  convertTargetId?: number;
+  convertProgress?: number;
+  formation?: FormationType;
 }
 
 export interface ProductionItem {
@@ -330,7 +344,9 @@ export interface VisualEffect {
     | 'sheep_convert'
     | 'water_splash'
     | 'build_dust'
-    | 'crater';
+    | 'crater'
+    | 'blood_splat'
+    | 'convert_beam';
   x: number;
   y: number;
   radius: number;
@@ -426,17 +442,26 @@ export interface GameEvent {
     | 'dock_bell'
     | 'fire'
     | 'chop'
-    | 'mine';
+    | 'mine'
+    | 'denied';
   message?: string;
   x?: number;
   y?: number;
 }
 
 export type GameCommand =
-  | { type: 'move'; unitIds: number[]; x: number; y: number; attackMove?: boolean }
+  | { type: 'move'; unitIds: number[]; x: number; y: number; attackMove?: boolean; formation?: FormationType }
+  | { type: 'patrol'; unitIds: number[]; x: number; y: number; formation?: FormationType }
+  | { type: 'set_formation'; unitIds: number[]; formation: FormationType }
   | { type: 'attack'; unitIds: number[]; targetId: number; isBuilding: boolean }
   | { type: 'gather'; unitIds: number[]; resourceId?: number; farmBuildingId?: number; animalUnitId?: number }
   | { type: 'build'; unitIds: number[]; buildingType: BuildingTypeId; tileX: number; tileY: number }
+  | {
+      type: 'build_wall_line';
+      unitIds: number[];
+      buildingType: 'wall' | 'gate';
+      tiles: Array<{ tileX: number; tileY: number }>;
+    }
   | { type: 'repair'; unitIds: number[]; buildingId: number }
   | { type: 'stop'; unitIds: number[]; hold?: boolean }
   | { type: 'train'; buildingId: number; unitType: UnitTypeId }

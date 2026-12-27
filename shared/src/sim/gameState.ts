@@ -12,6 +12,7 @@ import type {
   BuildingState,
   BuildingTypeId,
   EraNumber,
+  FormationType,
   GameCommand,
   GameEvent,
   GamePace,
@@ -92,6 +93,8 @@ export class GameSimulation {
   private nextGroupId = 1;
   private pendingEvents: GameEvent[] = [];
   private unitHash = new SpatialHash<UnitState>(4);
+  private solidResourceHash = new SpatialHash<ResourceNode>(4);
+  private repathsThisTick = 0;
   private unitNav = new Map<number, UnitNavMeta>();
   private armyGroups = new Map<number, ArmyGroupMeta>();
   private navDirty = false;
@@ -411,6 +414,9 @@ export class GameSimulation {
     if (player.techs.includes('shoora_medicine') && def.branch === 'padati') {
       hp *= 1.1;
     }
+    if (player.techs.includes('dharma_devotion') && type === 'healer') {
+      hp += 20;
+    }
     if (
       player.techs.includes('araba_doctrine') &&
       (def.branch === 'yantra' || def.isGunpowder)
@@ -651,8 +657,9 @@ export class GameSimulation {
         const units = this.getOwnedUnits(playerId, cmd.unitIds);
         if (units.length === 0) break;
 
-        // Tactical Chaturanga Combined-Arms Formation oriented to march direction!
-        const slots = this.nav.computeFormationSlots(units, cmd.x, cmd.y, player.team);
+        // Tactical Chaturanga Combined-Arms Formation (Line / Box / Staggered / Wedge) oriented to march direction!
+        const formation: FormationType = cmd.formation ?? units[0].formation ?? 'line';
+        const slots = this.nav.computeFormationSlots(units, cmd.x, cmd.y, player.team, 'land', formation);
 
         let groupId: number | undefined;
         let useSharedFlow = false;
@@ -660,6 +667,7 @@ export class GameSimulation {
         let sumX = 0;
         let sumY = 0;
         for (const u of units) {
+          if (cmd.formation) u.formation = cmd.formation;
           sumX += u.x;
           sumY += u.y;
           const sp = this.getEffectiveSpeed(player, u);
@@ -700,8 +708,10 @@ export class GameSimulation {
             type: cmd.attackMove ? 'attack_move' : 'move',
             targetX: slot.x,
             targetY: slot.y,
+            formation,
           };
           u.returningToDropoff = false;
+          u.fleeUntil = undefined;
           const meta = this.getOrCreateNavMeta(u);
           meta.groupId = groupId;
           meta.flowGoalX = useSharedFlow ? cmd.x : undefined;
@@ -725,14 +735,75 @@ export class GameSimulation {
         break;
       }
 
+      case 'set_formation': {
+        const units = this.getOwnedUnits(playerId, cmd.unitIds);
+        if (units.length === 0) break;
+        let cx = 0;
+        let cy = 0;
+        for (const u of units) {
+          u.formation = cmd.formation;
+          cx += u.x;
+          cy += u.y;
+        }
+        cx /= units.length;
+        cy /= units.length;
+        // Reform idle/moving army cleanly in place into the selected formation!
+        if (units.length >= 2) {
+          const slots = this.nav.computeFormationSlots(units, cx + 0.01, cy, player.team, 'land', cmd.formation);
+          for (const u of units) {
+            if (u.order.type === 'idle' || u.order.type === 'move' || u.order.type === 'hold') {
+              const slot = slots.get(u.id) ?? { x: u.x, y: u.y };
+              u.order = { type: 'move', targetX: slot.x, targetY: slot.y, formation: cmd.formation };
+              u.path = [{ x: slot.x, y: slot.y }];
+            }
+          }
+        }
+        break;
+      }
+
+      case 'patrol': {
+        const units = this.getOwnedUnits(playerId, cmd.unitIds);
+        if (units.length === 0) break;
+        const formation: FormationType = cmd.formation ?? units[0].formation ?? 'line';
+        const slots = this.nav.computeFormationSlots(units, cmd.x, cmd.y, player.team, 'land', formation);
+        for (const u of units) {
+          if (cmd.formation) u.formation = cmd.formation;
+          const slot = slots.get(u.id) ?? { x: cmd.x, y: cmd.y };
+          const uDomain = UNITS[u.type].domain ?? 'land';
+          u.order = {
+            type: 'patrol',
+            patrolFromX: u.x,
+            patrolFromY: u.y,
+            patrolToX: slot.x,
+            patrolToY: slot.y,
+            patrolLeg: 1,
+            targetX: slot.x,
+            targetY: slot.y,
+            formation,
+          };
+          u.returningToDropoff = false;
+          u.fleeUntil = undefined;
+          u.path = this.nav.findPath(u.x, u.y, slot.x, slot.y, player.team, 6000, UNITS[u.type].radius >= 0.55, uDomain);
+        }
+        break;
+      }
+
       case 'attack': {
         const units = this.getOwnedUnits(playerId, cmd.unitIds);
         for (const u of units) {
           this.clearUnitNavGroup(u.id);
+          u.fleeUntil = undefined;
           if (UNITS[u.type].canHeal && !cmd.isBuilding) {
             const target = this.units.get(cmd.targetId);
             if (target && this.isAlly(playerId, target.ownerId)) {
               u.order = { type: 'heal', targetId: cmd.targetId };
+              u.path = [];
+              continue;
+            }
+            if (target && target.ownerId > 0 && !this.isAlly(playerId, target.ownerId) && !target.isHero && UNITS[target.type].domain !== 'water') {
+              u.order = { type: 'convert', targetId: cmd.targetId };
+              u.convertTargetId = cmd.targetId;
+              u.convertProgress = 0;
               u.path = [];
               continue;
             }
@@ -874,6 +945,47 @@ export class GameSimulation {
           u.path = this.nav.findPath(u.x, u.y, cx, cy, player.team);
         }
         this.pushEvent({ playerId, kind: 'sfx', sfx: 'build', x: cx, y: cy });
+        break;
+      }
+
+      case 'build_wall_line': {
+        const def = BUILDINGS[cmd.buildingType];
+        if (!def || player.era < def.era || cmd.tiles.length === 0) break;
+        const costPerTile = this.getBuildingCost(player, cmd.buildingType);
+        const placed: BuildingState[] = [];
+        const seen = new Set<string>();
+        for (const t of cmd.tiles.slice(0, 60)) {
+          const key = `${t.tileX},${t.tileY}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (!this.canPlaceBuilding(playerId, cmd.buildingType, t.tileX, t.tileY)) continue;
+          if (!this.spend(player, costPerTile)) break;
+          placed.push(this.createBuilding(playerId, cmd.buildingType, t.tileX, t.tileY, false));
+        }
+        if (placed.length === 0) {
+          this.pushEvent({ playerId, kind: 'sfx', sfx: 'denied' });
+          break;
+        }
+        const builders = this.getOwnedUnits(playerId, cmd.unitIds).filter(
+          (u) => UNITS[u.type].canBuild,
+        );
+        // Assign each builder to their nearest newly placed wall segment (they auto-chain through the whole wall!)
+        for (let i = 0; i < builders.length; i++) {
+          const u = builders[i];
+          const chosen = placed[Math.min(placed.length - 1, Math.floor((i * placed.length) / Math.max(1, builders.length)))];
+          const cx = chosen.tileX + chosen.size / 2;
+          const cy = chosen.tileY + chosen.size / 2;
+          u.order = { type: 'build', targetId: chosen.id };
+          u.returningToDropoff = false;
+          u.path = this.nav.findPath(u.x, u.y, cx, cy, player.team);
+        }
+        this.pushEvent({
+          playerId,
+          kind: 'sfx',
+          sfx: 'build',
+          x: placed[0].tileX + 0.5,
+          y: placed[0].tileY + 0.5,
+        });
         break;
       }
 
@@ -1263,6 +1375,7 @@ export class GameSimulation {
 
     this.tick++;
     this.timeSec = this.tick * SIM_DT;
+    this.repathsThisTick = 0;
 
     if (this.navDirty) {
       this.rebuildNav();
@@ -1309,6 +1422,19 @@ export class GameSimulation {
       this.getPlayerTeamMap(),
       this.resources.values(),
     );
+    // Rebuild O(1) solid-resource spatial hash ONLY when resources/buildings change (eliminates O(U*R) skirmish lag!)
+    this.solidResourceHash.clear();
+    for (const r of this.resources.values()) {
+      if (r.amount <= 0) continue;
+      if (
+        (r.kind === 'teak_forest' && !r.felled) ||
+        r.kind === 'orchard' ||
+        r.kind === 'gold_mine' ||
+        r.kind === 'stone_quarry'
+      ) {
+        this.solidResourceHash.insert(r);
+      }
+    }
     this.navDirty = false;
   }
 
@@ -1576,7 +1702,12 @@ export class GameSimulation {
       if (!player.techs.includes(techId)) {
         player.techs.push(techId);
         // Apply retroactive maxHP updates for HP-boosting techs
-        if (techId === 'stirrup_barding' || techId === 'shoora_medicine' || techId === 'araba_doctrine') {
+        if (
+          techId === 'stirrup_barding' ||
+          techId === 'shoora_medicine' ||
+          techId === 'araba_doctrine' ||
+          techId === 'dharma_devotion'
+        ) {
           for (const u of this.units.values()) {
             if (u.ownerId === player.id) {
               const oldMax = u.maxHp;
@@ -1737,11 +1868,11 @@ export class GameSimulation {
           break;
         }
         case 'attack_move': {
-          const enemyU = this.findNearestEnemyUnit(player.id, u.x, u.y, Math.max(def.vision, def.range + 2));
+          const enemyU = this.findNearestEnemyUnit(player.id, u.x, u.y, Math.max(def.vision + 2, def.range + 3.5, 10.5));
           if (enemyU) {
             this.engageUnit(player, u, enemyU);
           } else {
-            const enemyB = this.findNearestEnemyBuilding(player.id, u.x, u.y, Math.max(def.vision - 1, def.range + 1));
+            const enemyB = this.findNearestEnemyBuilding(player.id, u.x, u.y, Math.max(def.vision, def.range + 2));
             if (enemyB) {
               this.engageBuilding(player, u, enemyB);
             } else {
@@ -1756,10 +1887,14 @@ export class GameSimulation {
           }
           break;
         }
+        case 'patrol': {
+          this.handlePatrolUnit(player, u);
+          break;
+        }
         case 'attack_unit': {
           const target = u.order.targetId ? this.units.get(u.order.targetId) : undefined;
           if (!target || target.hp <= 0 || this.isAlly(player.id, target.ownerId)) {
-            const nextEnemy = this.findNearestEnemyUnit(player.id, u.x, u.y, def.vision);
+            const nextEnemy = this.findNearestEnemyUnit(player.id, u.x, u.y, Math.max(def.vision + 3, 12.5));
             if (nextEnemy) {
               u.order.targetId = nextEnemy.id;
             } else {
@@ -1796,6 +1931,10 @@ export class GameSimulation {
           this.handleHealer(player, u);
           break;
         }
+        case 'convert': {
+          this.handleConvertUnit(player, u);
+          break;
+        }
         case 'pickup_relic': {
           this.handleRelicCarrier(player, u);
           break;
@@ -1823,7 +1962,7 @@ export class GameSimulation {
   private handleIdleUnit(player: PlayerState, u: UnitState): void {
     const def = UNITS[u.type];
     if (def.canHeal && this.tick % 6 === 0) {
-      const wounded = this.findNearestWoundedAlly(player.id, u.x, u.y, 7);
+      const wounded = this.findNearestWoundedAlly(player.id, u.x, u.y, 8.5);
       if (wounded) {
         u.order = { type: 'heal', targetId: wounded.id };
       }
@@ -1831,17 +1970,149 @@ export class GameSimulation {
     }
     if (def.canGather || def.canTrade || def.attack <= 0) return;
 
-    // Auto-engage enemies entering aggro radius
-    if (this.tick % 4 === u.id % 4) {
-      const aggro = Math.max(def.range + 2.5, Math.min(def.vision, 7.5));
+    // Responsive AoE-grade vicinity aggro so the ENTIRE nearby army moves to engage enemies!
+    if (this.tick % 2 === u.id % 2) {
+      const aggro = Math.max(def.range + 4.5, def.vision + 2.5, 11.5);
       const enemy = this.findNearestEnemyUnit(player.id, u.x, u.y, aggro);
       if (enemy) {
+        u.order = { type: 'attack_unit', targetId: enemy.id };
         this.engageUnit(player, u, enemy);
         return;
       }
-      const enemyB = this.findNearestEnemyBuilding(player.id, u.x, u.y, Math.max(def.range, 4.5));
+      const enemyB = this.findNearestEnemyBuilding(player.id, u.x, u.y, Math.max(def.range + 1.5, 6.0));
       if (enemyB) {
         this.engageBuilding(player, u, enemyB);
+      }
+    }
+  }
+
+  private handlePatrolUnit(player: PlayerState, u: UnitState): void {
+    const def = UNITS[u.type];
+    const enemyU = this.findNearestEnemyUnit(player.id, u.x, u.y, Math.max(def.vision + 1.5, def.range + 3, 10.5));
+    if (enemyU && def.attack > 0) {
+      this.engageUnit(player, u, enemyU);
+      return;
+    }
+    const enemyB = this.findNearestEnemyBuilding(player.id, u.x, u.y, Math.max(def.range + 1, 5.5));
+    if (enemyB && def.attack > 0) {
+      this.engageBuilding(player, u, enemyB);
+      return;
+    }
+    const leg = u.order.patrolLeg ?? 1;
+    const gx = leg === 1 ? (u.order.patrolToX ?? u.x) : (u.order.patrolFromX ?? u.x);
+    const gy = leg === 1 ? (u.order.patrolToY ?? u.y) : (u.order.patrolFromY ?? u.y);
+    if (Math.hypot(gx - u.x, gy - u.y) <= 0.85) {
+      u.order.patrolLeg = leg === 1 ? 0 : 1;
+      u.path = [];
+      return;
+    }
+    this.followPathOrMove(player, u, gx, gy, 0.55);
+  }
+
+  /** Monastery Vaidya Monk Conversion: chants with golden lotus aura to persuade an enemy unit to join your empire! */
+  private handleConvertUnit(player: PlayerState, u: UnitState): void {
+    const target = u.order.targetId ? this.units.get(u.order.targetId) : undefined;
+    if (
+      !target ||
+      target.hp <= 0 ||
+      target.ownerId === 0 ||
+      this.isAlly(player.id, target.ownerId) ||
+      target.isHero ||
+      UNITS[target.type].domain === 'water'
+    ) {
+      u.convertProgress = 0;
+      u.convertTargetId = undefined;
+      u.order = { type: 'idle' };
+      return;
+    }
+    const hasDevotion = player.techs.includes('dharma_devotion');
+    const convRange = hasDevotion ? 9.5 : 7.5;
+    const dist = Math.hypot(target.x - u.x, target.y - u.y);
+    if (dist > convRange) {
+      this.followPathOrMove(player, u, target.x, target.y, convRange - 0.8);
+      return;
+    }
+    u.animState = 'heal';
+    u.facing = Math.atan2(target.y - u.y, target.x - u.x);
+    if (u.convertTargetId !== target.id) {
+      u.convertTargetId = target.id;
+      u.convertProgress = 0;
+    }
+    // Faster conversion with Dharma Devotion; Scouts/Light Cavalry resist conversion longer (classic AoE counter!)
+    const isScoutResistant = target.type === 'sawar' || target.type === 'mavala';
+    const baseSec = (hasDevotion ? 3.8 : 5.4) * (isScoutResistant ? 1.55 : 1.0);
+    u.convertProgress = (u.convertProgress ?? 0) + SIM_DT / baseSec;
+
+    if (this.tick % 16 === u.id % 16) {
+      this.addEffect({
+        kind: 'convert_beam',
+        x: target.x,
+        y: target.y,
+        radius: 0.9,
+        duration: 0.7,
+        color: '#ffe066',
+      });
+      this.pushEvent({ playerId: player.id, kind: 'sfx', sfx: 'bell', x: u.x, y: u.y });
+    }
+
+    if ((u.convertProgress ?? 0) >= 1.0) {
+      target.ownerId = player.id;
+      target.order = { type: 'idle' };
+      target.path = [];
+      u.convertProgress = 0;
+      u.convertTargetId = undefined;
+      u.order = { type: 'idle' };
+      this.addEffect({
+        kind: 'era_up',
+        x: target.x,
+        y: target.y,
+        radius: 1.5,
+        duration: 1.2,
+        color: '#ffe066',
+        label: `Converted ${UNITS[target.type].name}!`,
+      });
+      this.pushEvent({
+        playerId: player.id,
+        kind: 'relic_captured',
+        sfx: 'bell',
+        message: `Vaidya Monk converted an enemy ${UNITS[target.type].name}!`,
+        x: target.x,
+        y: target.y,
+      });
+    }
+  }
+
+  /** Rally ALL nearby idle or guarding allied soldiers within radius when an ally or building is attacked! */
+  private alertNearbyAllies(
+    defenderPlayerId: number,
+    attackerPlayer: PlayerState,
+    hitX: number,
+    hitY: number,
+    radius = 13.5,
+  ): void {
+    const defender = this.players.get(defenderPlayerId);
+    if (!defender) return;
+    const nearby = this.unitHash.queryRadius(hitX, hitY, radius);
+    let attackerUnit: UnitState | null = null;
+    let bestAttD = 11.5;
+    for (let i = 0; i < nearby.length; i++) {
+      const c = nearby[i];
+      if (c.hp <= 0 || c.ownerId !== attackerPlayer.id) continue;
+      const d = Math.hypot(c.x - hitX, c.y - hitY);
+      if (d < bestAttD) {
+        bestAttD = d;
+        attackerUnit = c;
+      }
+    }
+    if (!attackerUnit) return;
+
+    for (let i = 0; i < nearby.length; i++) {
+      const ally = nearby[i];
+      if (ally.hp <= 0 || !this.isAlly(defenderPlayerId, ally.ownerId)) continue;
+      const aDef = UNITS[ally.type];
+      if (aDef.canGather || aDef.canTrade || aDef.isHerdable || aDef.isHuntable || aDef.attack <= 0) continue;
+      if (ally.order.type === 'idle') {
+        ally.order = { type: 'attack_unit', targetId: attackerUnit.id };
       }
     }
   }
@@ -1952,17 +2223,17 @@ export class GameSimulation {
       }
     }
 
-    // 2. Wild Gaia Grazing & Startled Deer Fleeing (fast 10Hz reaction so deer bound away BEFORE cavalry collides!)
+    // 2. Wild Gaia Grazing & Startled Deer Fleeing (fast reaction to approaching cavalry/troops without infinitely kiting ranged hunters!)
     if (u.ownerId === 0) {
-      if (def.isHuntable && this.tick % 2 === u.id % 2 && u.order.type === 'idle') {
-        const nearby = this.unitHash.queryRadius(u.x, u.y, 4.6);
+      if (def.isHuntable && this.tick % 2 === u.id % 2 && u.order.type === 'idle' && u.hp >= u.maxHp) {
+        const nearby = this.unitHash.queryRadius(u.x, u.y, 3.3);
         const scarer = nearby.find(
           (o) => o.ownerId > 0 && o.hp > 0 && !UNITS[o.type].isHerdable && !UNITS[o.type].isHuntable,
         );
         if (scarer) {
           const ang = Math.atan2(u.y - scarer.y, u.x - scarer.x);
-          const fx = Math.max(2, Math.min(this.map.width - 2, u.x + Math.cos(ang) * 5.8));
-          const fy = Math.max(2, Math.min(this.map.height - 2, u.y + Math.sin(ang) * 5.8));
+          const fx = Math.max(2, Math.min(this.map.width - 2, u.x + Math.cos(ang) * 4.8));
+          const fy = Math.max(2, Math.min(this.map.height - 2, u.y + Math.sin(ang) * 4.8));
           u.order = { type: 'move', targetX: fx, targetY: fy };
           u.path = this.nav.findPath(u.x, u.y, fx, fy, 0, 2000, false, 'land');
         }
@@ -1984,7 +2255,8 @@ export class GameSimulation {
           u.order = { type: 'idle' };
           u.path = [];
         } else {
-          const step = Math.min(d, def.speed * SIM_DT);
+          const moveSpd = def.isHuntable && u.hp < u.maxHp ? def.speed * 0.82 : def.speed;
+          const step = Math.min(d, moveSpd * SIM_DT);
           const nx = u.x + (dx / d) * step;
           const ny = u.y + (dy / d) * step;
           if (this.nav.isWalkable(Math.floor(nx), Math.floor(ny), 0, 'land')) {
@@ -2096,13 +2368,75 @@ export class GameSimulation {
       }
     }
 
-    const killRange = aDef.isHuntable ? 2.6 : 1.15;
+    const killRange = aDef.isHuntable ? 4.6 : 1.15;
     if (dist > killRange) {
       this.followPathOrMove(player, u, animal.x, animal.y, killRange * 0.85);
       return;
     }
 
-    // Slaughter / Hunt! Convert animal cleanly into a physical harvestable carcass on the ground
+    // === AUTHENTIC MULTI-SHOT CHITAL DEER HUNTING ===
+    // Wild deer take 2 throwing javelin shots (9 dmg vs 18 HP) and bolt ~4.2 tiles after the first hit before dropping!
+    if (aDef.isHuntable && animal.hp > 9) {
+      u.facing = Math.atan2(animal.y - u.y, animal.x - u.x);
+      if (u.attackCooldown <= 0) {
+        u.attackCooldown = 0.9;
+        u.animState = 'attack';
+        u.lastAttackTime = this.timeSec;
+        u.lastAttackX = animal.x;
+        u.lastAttackY = animal.y;
+        animal.hp = Math.max(0, animal.hp - 9);
+        animal.lastHitTime = this.timeSec;
+        this.spawnProjectile({
+          ownerId: player.id,
+          kind: 'javelin',
+          startX: u.x,
+          startY: u.y,
+          targetX: animal.x,
+          targetY: animal.y,
+          speed: 14.5,
+          damage: 0,
+          splashRadius: 0,
+          bonusVs: {},
+        });
+        this.pushEvent({ playerId: player.id, kind: 'sfx', sfx: 'bow', x: u.x, y: u.y });
+        this.addEffect({
+          kind: 'blood_splat',
+          x: animal.x,
+          y: animal.y,
+          radius: 0.32,
+          duration: 0.55,
+          color: '#9e1c16',
+        });
+        // Startled wounded deer bounds ~4.2 tiles away across the clearing before hunter lands the 2nd shot!
+        const fleeAng = Math.atan2(animal.y - u.y, animal.x - u.x) + ((animal.id % 3) - 1) * 0.35;
+        const fx = Math.max(2, Math.min(this.map.width - 2, animal.x + Math.cos(fleeAng) * 4.2));
+        const fy = Math.max(2, Math.min(this.map.height - 2, animal.y + Math.sin(fleeAng) * 4.2));
+        animal.order = { type: 'move', targetX: fx, targetY: fy };
+        animal.path = [{ x: fx, y: fy }];
+      }
+      return;
+    }
+
+    // Final hunting shot or sheep slaughter -> convert cleanly into a sculpted fallen carcass!
+    if (aDef.isHuntable) {
+      u.facing = Math.atan2(animal.y - u.y, animal.x - u.x);
+      if (u.attackCooldown > 0) return;
+      u.attackCooldown = 0.9;
+      u.animState = 'attack';
+      u.lastAttackTime = this.timeSec;
+      this.spawnProjectile({
+        ownerId: player.id,
+        kind: 'javelin',
+        startX: u.x,
+        startY: u.y,
+        targetX: animal.x,
+        targetY: animal.y,
+        speed: 14.5,
+        damage: 0,
+        splashRadius: 0,
+        bonusVs: {},
+      });
+    }
     const foodAmount = aDef.carcassFood ?? 120;
     const carcassId = this.nextEntityId++;
     const carcass: ResourceNode = {
@@ -2746,6 +3080,26 @@ export class GameSimulation {
             } else {
               builder.order = { type: 'idle' };
             }
+          } else if (def.isWall || def.isGate) {
+            // Auto-chain Kisans smoothly along continuous dragged Durga Wall / Gate lines!
+            const nextWall = this.findNearestFriendlyBuilding(
+              player.id,
+              builder.x,
+              builder.y,
+              (nb) => Boolean(!nb.built && nb.hp > 0 && nb.id !== b.id && (BUILDINGS[nb.type].isWall || BUILDINGS[nb.type].isGate)),
+            );
+            if (nextWall && Math.hypot(nextWall.tileX + 0.5 - builder.x, nextWall.tileY + 0.5 - builder.y) <= 10.5) {
+              builder.order = { type: 'build', targetId: nextWall.id };
+              builder.path = this.nav.findPath(
+                builder.x,
+                builder.y,
+                nextWall.tileX + nextWall.size * 0.5,
+                nextWall.tileY + nextWall.size * 0.5,
+                player.team,
+              );
+            } else {
+              builder.order = { type: 'idle' };
+            }
           } else {
             builder.order = { type: 'idle' };
           }
@@ -3331,6 +3685,23 @@ export class GameSimulation {
     victim.hp -= finalDmg;
     victim.lastHitTime = this.timeSec;
 
+    // Subtle battle blood burst on living land hits (never on ships or wooden siege engines!)
+    if (
+      vDef.domain !== 'water' &&
+      vDef.branch !== 'yantra' &&
+      finalDmg >= 3 &&
+      (this.tick + victim.id) % 2 === 0
+    ) {
+      this.addEffect({
+        kind: 'blood_splat',
+        x: victim.x,
+        y: victim.y,
+        radius: vDef.branch === 'gajabala' ? 0.52 : 0.34,
+        duration: 0.48,
+        color: '#9c1814',
+      });
+    }
+
     // Maratha Chauth looting on enemy villagers or trade carts!
     if (lootsChauth && (vDef.canGather || vDef.canTrade)) {
       const loot = CIVILIZATIONS[attacker.civ].bonuses.chauthLootPerHit;
@@ -3338,6 +3709,50 @@ export class GameSimulation {
     }
 
     this.notifyUnderAttack(vPlayer.id, victim.x, victim.y);
+
+    // Rally ENTIRE nearby allied army in the vicinity to fight back!
+    this.alertNearbyAllies(vPlayer.id, attacker, victim.x, victim.y, 13.5);
+
+    // Villager Self-Preservation: Kisans NEVER stand still and die when raided — flee to safety / garrison!
+    if (
+      victim.hp > 0 &&
+      victim.type === 'villager' &&
+      victim.order.type !== 'garrison' &&
+      (victim.fleeUntil ?? 0) < this.timeSec
+    ) {
+      victim.fleeUntil = this.timeSec + 3.2;
+      const shelter = this.findNearestFriendlyBuilding(
+        vPlayer.id,
+        victim.x,
+        victim.y,
+        (sb) => this.canUnitGarrisonIn(victim, sb),
+      );
+      if (shelter && Math.hypot(shelter.tileX + shelter.size * 0.5 - victim.x, shelter.tileY + shelter.size * 0.5 - victim.y) <= 15) {
+        victim.order = { type: 'garrison', targetId: shelter.id };
+        victim.returningToDropoff = false;
+        victim.path = this.nav.findPath(
+          victim.x,
+          victim.y,
+          shelter.tileX + shelter.size * 0.5,
+          shelter.tileY + shelter.size * 0.5,
+          vPlayer.team,
+          4000,
+          false,
+          'land',
+        );
+      } else {
+        // Sprint 8 tiles directly away from nearby enemy attackers!
+        const threat = this.findNearestEnemyUnit(vPlayer.id, victim.x, victim.y, 10);
+        const awayAng = threat
+          ? Math.atan2(victim.y - threat.y, victim.x - threat.x)
+          : Math.atan2((shelter?.tileY ?? this.map.height * 0.5) - victim.y, (shelter?.tileX ?? this.map.width * 0.5) - victim.x);
+        const runX = Math.max(2, Math.min(this.map.width - 2, victim.x + Math.cos(awayAng) * 8.2));
+        const runY = Math.max(2, Math.min(this.map.height - 2, victim.y + Math.sin(awayAng) * 8.2));
+        victim.order = { type: 'move', targetX: runX, targetY: runY };
+        victim.returningToDropoff = false;
+        victim.path = this.nav.findPath(victim.x, victim.y, runX, runY, vPlayer.team, 3000, false, 'land');
+      }
+    }
 
     if (victim.hp <= 0) {
       this.dropRelicIfCarried(victim);
@@ -3382,6 +3797,7 @@ export class GameSimulation {
 
     if (owner) {
       this.notifyUnderAttack(owner.id, cx, cy);
+      this.alertNearbyAllies(owner.id, attacker, cx, cy, 14.5);
     }
 
     if (building.hp <= 0) {
@@ -3565,53 +3981,64 @@ export class GameSimulation {
     }
 
     if (!usedFlow) {
-      const navChanged = meta.navVersion !== this.nav.navVersion;
-      const goalShifted = Math.hypot(goalX - meta.pathGoalX, goalY - meta.pathGoalY) > 2.1;
-      const canRepath = this.tick - meta.lastRepathTick >= 7;
+      // Fast open-field corridor bypass: skip A* completely when straight line to goal is clear (massive skirmish speedup!)
+      const hasDirectClear =
+        distGoal <= 14 &&
+        this.nav.hasClearCorridor(u.x, u.y, goalX, goalY, Math.max(0.32, rU), player.team, domain);
 
-      if (
-        u.path.length === 0 ||
-        navChanged ||
-        (goalShifted && canRepath)
-      ) {
-        u.path = this.nav.findPath(u.x, u.y, goalX, goalY, player.team, 6000, wide, domain);
-        meta.pathGoalX = goalX;
-        meta.pathGoalY = goalY;
-        meta.navVersion = this.nav.navVersion;
-        meta.lastRepathTick = this.tick;
-      }
-
-      // Smooth waypoint lookahead & corner skipping so units never stutter at waypoint vertices
-      while (u.path.length > 1) {
-        const w0 = u.path[0];
-        if (Math.hypot(w0.x - u.x, w0.y - u.y) < 0.58) {
-          u.path.shift();
-          continue;
-        }
-        const w1 = u.path[1];
-        if (
-          Math.hypot(w1.x - u.x, w1.y - u.y) < 10 &&
-          this.nav.hasClearCorridor(u.x, u.y, w1.x, w1.y, Math.max(0.32, rU), player.team, domain)
-        ) {
-          u.path.shift();
-        } else {
-          break;
-        }
-      }
-
-      if (u.path.length === 1 && Math.hypot(u.path[0].x - u.x, u.path[0].y - u.y) < 0.35) {
-        u.path.shift();
-      }
-
-      const wp = u.path[0] ?? { x: goalX, y: goalY };
-      const dx = wp.x - u.x;
-      const dy = wp.y - u.y;
-      const d = Math.hypot(dx, dy);
-      if (d > 0.001) {
-        dirX = dx / d;
-        dirY = dy / d;
+      if (hasDirectClear) {
+        u.path = [];
+        dirX = (goalX - u.x) / distGoal;
+        dirY = (goalY - u.y) / distGoal;
       } else {
-        return;
+        const navChanged = meta.navVersion !== this.nav.navVersion;
+        const goalShifted = Math.hypot(goalX - meta.pathGoalX, goalY - meta.pathGoalY) > 2.1;
+        const canRepath = this.tick - meta.lastRepathTick >= 8;
+
+        if (
+          (u.path.length === 0 || navChanged || (goalShifted && canRepath)) &&
+          this.repathsThisTick < 8
+        ) {
+          this.repathsThisTick++;
+          u.path = this.nav.findPath(u.x, u.y, goalX, goalY, player.team, 6000, wide, domain);
+          meta.pathGoalX = goalX;
+          meta.pathGoalY = goalY;
+          meta.navVersion = this.nav.navVersion;
+          meta.lastRepathTick = this.tick;
+        }
+
+        // Smooth waypoint lookahead & corner skipping so units never stutter at waypoint vertices
+        while (u.path.length > 1) {
+          const w0 = u.path[0];
+          if (Math.hypot(w0.x - u.x, w0.y - u.y) < 0.58) {
+            u.path.shift();
+            continue;
+          }
+          const w1 = u.path[1];
+          if (
+            Math.hypot(w1.x - u.x, w1.y - u.y) < 10 &&
+            this.nav.hasClearCorridor(u.x, u.y, w1.x, w1.y, Math.max(0.32, rU), player.team, domain)
+          ) {
+            u.path.shift();
+          } else {
+            break;
+          }
+        }
+
+        if (u.path.length === 1 && Math.hypot(u.path[0].x - u.x, u.path[0].y - u.y) < 0.35) {
+          u.path.shift();
+        }
+
+        const wp = u.path[0] ?? { x: goalX, y: goalY };
+        const dx = wp.x - u.x;
+        const dy = wp.y - u.y;
+        const d = Math.hypot(dx, dy);
+        if (d > 0.001) {
+          dirX = dx / d;
+          dirY = dy / d;
+        } else {
+          return;
+        }
       }
     }
 
@@ -3954,20 +4381,15 @@ export class GameSimulation {
         }
       }
 
-      // Solid physical push-out from standing trees, orchard bushes, gold mines & stone quarries!
-      // Prevents dense cavalry/infantry crowds from ever clipping visually through trunks or rocks.
+      // O(1) Solid physical push-out from standing trees, orchard bushes, gold mines & stone quarries!
+      // Uses pre-built solidResourceHash instead of iterating all 450+ resources per unit (eliminates skirmish lag!)
       if (domain === 'land') {
-        for (const r of this.resources.values()) {
-          if (r.amount <= 0) continue;
-          const isSolid =
-            (r.kind === 'teak_forest' && !r.felled) ||
-            r.kind === 'orchard' ||
-            r.kind === 'gold_mine' ||
-            r.kind === 'stone_quarry';
-          if (!isSolid) continue;
+        const nearRes = this.solidResourceHash.queryRadius(u.x, u.y, 1.35);
+        for (let i = 0; i < nearRes.length; i++) {
+          const r = nearRes[i];
+          if (r.amount <= 0 || (r.kind === 'teak_forest' && r.felled)) continue;
           const dx = u.x - r.x;
           const dy = u.y - r.y;
-          if (Math.abs(dx) > 1.35 || Math.abs(dy) > 1.35) continue;
           const obsR = r.kind === 'gold_mine' || r.kind === 'stone_quarry' ? 0.50 : 0.40;
           const minR = rU + obsR;
           const d = Math.hypot(dx, dy);
@@ -4015,14 +4437,9 @@ export class GameSimulation {
     const cap = BUILDINGS[b.type].garrisonCapacity ?? 0;
     if (cap <= 0 || b.garrisonedCount >= cap) return false;
     const def = UNITS[u.type];
-    if (def.domain === 'water' || def.isHerdable || def.isHuntable) return false;
-    // Authentic AoE II/IV: villagers, foot infantry, foot archers/musketeers & healers can shelter inside TC/Towers!
-    return (
-      u.type === 'villager' ||
-      u.type === 'healer' ||
-      def.branch === 'padati' ||
-      def.branch === 'dhanurdhar'
-    );
+    if (def.domain === 'water' || def.isHerdable || def.isHuntable || def.canTrade) return false;
+    // Allow ALL walking land units (Kisans, Infantry, Archers, Cavalry, Elephants, Monks — everything except wheeled siege!)
+    return def.branch !== 'yantra';
   }
 
   private handleGarrisonUnit(player: PlayerState, u: UnitState): void {

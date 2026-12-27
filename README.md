@@ -43,8 +43,9 @@ A big thank you to **AI (Google Antigravity & Gemini)** for making this possible
   - **7 bespoke 3D tools & contact animations:** woodcutter axes (standing trees shudder on each blow and topple with gravity after 3 axe strikes into horizontal logs), curved overhead mining pickaxes against crystalline 24k *Suvarna* gold veins & granite quarries, woven fruit baskets in orchards, farming hoes on plowed furrows, bamboo fishing spears for **Riverbank Shore Fish**, butcher knives for herded sheep/deer, and carpenter mallets flush against scaffolding.
   - **Smart Anti-Crowding Load-Balancing & Carry Readouts:** Ordering a group of Kisans onto one orchard bush, forest tree, or gold vein automatically distributes them evenly across adjacent sibling nodes and open perimeter work-slots, with live carried counts (`X / 12`) displayed in the HUD and above selected villagers.
   - **Authentic Sheep Claiming & Herding:** Scout cavalry and units claim wild neutral sheep flocks; claimed sheep can be controlled like any unit or herded beneath the *Rajadhani* by Kisans, while riders steer cleanly around flocks.
-- **Garrisoning & Town Bell:** Shelter up to **15** citizens/foot troops inside a *Rajadhani* Citadel or **5** inside a *Burj* Watchtower for healing and **bonus defensive arrow volleys**. Press **`B`** (or click **🔔 Ring Town Bell**) to call nearby villagers into shelter, then press **`B`** again to send everyone automatically back to their exact previous jobs!
-- **Multi-Move Combat & Context-Sensitive RTS Cursors:** Sculpted anatomical warriors, horses, and elephants with multi-move combo choreography, 3D steel slash arcs, hit-stagger, and 9 live context cursors (Attack Dagger/Knife on enemies, Woodcutter Axe, Mining Pickaxe, Fishing Spear, Harvest Basket, Builder Mallet, Garrison Shield, Healing Lotus).
+- **Garrisoning, Town Bell & Drag-to-Build Walls:** Shelter up to **15** villagers or walking land troops inside a *Rajadhani* Citadel or **5** inside a *Burj* Watchtower for healing and **bonus defensive arrow volleys**. Press **`B`** (Town Bell) to shelter Kisans and return them to work automatically, and click-and-drag to lay continuous **Durga Stone Walls** with Kisans auto-chaining along the wall line.
+- **Monastery Conversion, Formations, Patrol & Civilization Tech Tree:** Build a *Mandir (Monastery)* to train *Vaidya Monks* who heal allies, carry Sacred Relics, and convert enemy soldiers/elephants. Command armies with **4 AoE formations** (*Line, Box, Staggered, Wedge*), **Patrol (`Z`)**, full **vicinity counter-aggro**, villager self-preservation fleeing, an interactive **Civilization Tech Tree (`F5`)**, and full **AoE II:DE Grid Hotkeys (`Q W E R / A S D F / Z X C V`)**.
+- **Articulated Combat, Deaths & Context-Sensitive RTS Cursors:** Sculpted anatomical warriors, horses, and elephants with multi-move combo choreography, 3D steel slash arcs, articulated 3D falling death animations with subtle crimson battle blood, organic multi-shot *Chital* deer hunting, and 9 live context cursors (Attack Dagger, Woodcutter Axe, Mining Pickaxe, Fishing Spear, Harvest Basket, Builder Mallet, Garrison Shield, Healing Lotus).
 
 ### 6 Historically Authentic Medieval Indian Civilizations
 1. **Chola Empire:** *Eri* irrigation reservoirs (+35% farm yield), *Ayyavole* trade guild gold, naval supremacy, and **Velaikkarar** oath-bound heavy infantry with morale aura.
@@ -67,16 +68,18 @@ A big thank you to **AI (Google Antigravity & Gemini)** for making this possible
 |---|---|
 | Select / Drag-Box Select | Left-Click / Left-Drag |
 | Select All Visible of Same Unit Type | Double-Click Unit |
-| Smart Right-Click (Move / Gather / Shore Fish / Garrison / Build / Attack / Rally) | Right-Click |
-| Attack-Move | `A` + Left-Click |
+| Smart Right-Click (Move / Gather / Hunt / Garrison / Build / Attack / Convert / Rally) | Right-Click |
+| Build, Train & Research Grid (AoE II:DE Default) | `Q W E R / A S D F` (Tabs: `Z X C V`) |
+| Continuous Durga Stone Wall | Select Wall (`C` → `W`), then Left-Click & Drag |
+| Attack-Move / Patrol / Hold Ground / Stop | `A` / `Z` / `F` / `S` |
+| Army Formations (Line / Box / Staggered / Wedge) | `W` / `E` / `R` / `D` |
+| Garrison Mode / Ring Town Bell / Ungarrison All | `T` / `B` / `G` (or `U`) |
 | Active Tactical Ability (*Chakravyuha / Tulughma / Stampede / Baan Salvo / Ganimi Kava*) | `Q` |
-| Ring Town Bell / All Back to Work (with *Rajadhani* selected) | `B` |
-| Ungarrison All (with *Rajadhani* or *Burj* selected) | `U` |
-| Hold Ground | `G` |
-| Jump to *Rajadhani* Citadel | `H` |
-| Cycle Idle *Kisan* Villager | `.` (Period) |
+| Jump to *Rajadhani* Citadel / Last Alert | `H` / `Space` |
+| Cycle Idle *Kisan* Villager / Idle Military Unit | `.` (Period) / `,` (Comma) |
+| Civilization Tech Tree / Historical Codex | `F5` / `F1` |
 | Assign / Recall Control Groups | `Ctrl+1..9` / `1..9` (double-tap to center) |
-| Pan & Zoom Camera | `WASD` / Arrow Keys / Middle-Drag / Minimap / Scroll Wheel |
+| Pan & Zoom Camera | Arrow Keys / Middle-Drag / Minimap / Edge / Scroll Wheel (or toggle `WASD`) |
 | Cancel Placement / Mode | `Esc` or Right-Click |
 | Delete Selected Entity | `Delete` / `Backspace` |
 
@@ -140,7 +143,7 @@ samrajya/
 ├── shared/               # Deterministic 20Hz simulation, 6 civs, 4 eras, 31 units, 18 buildings, maps, flow-field/A* pathfinding, Fog of War, AI
 ├── client/               # Vite + React HUD + Three.js WebGL2 PBR 3D engine (with automatic 2D fallback) + procedural Web Audio SFX
 ├── server/               # Authoritative Node.js + ws WebSocket server, 4-letter rooms, session reconnects, AI takeover
-├── tests/                # 31 Vitest automated tests (economy, shore fish, garrison/bell, anti-crowding, animal navigation, combat counters, pathfinding, multiplayer sync)
+├── tests/                # 39 Vitest automated tests (economy, shore fish, garrison/bell, drag-walls, formations, patrol, monk conversion, deer hunting, 80-unit skirmish perf)
 ├── .github/workflows/    # Automatic GitHub Pages deployment with Render multiplayer server bridge
 ├── render.yaml           # One-click free Render cloud multiplayer Blueprint
 └── Dockerfile            # Single-port production container

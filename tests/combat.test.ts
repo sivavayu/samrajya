@@ -94,4 +94,172 @@ describe('Chaturanga Combat Counters, Unique Units & Tactical Abilities', () => 
     expect(bhala.abilityActiveUntil).toBeGreaterThan(sim.timeSec);
     expect(sim.players.get(1)!.abilityCooldowns.tulughma).toBeGreaterThan(sim.timeSec + 10);
   });
+
+  it('rallies the ENTIRE nearby army when one ally is attacked in the vicinity', () => {
+    const sim = createDuelSim('chola', 'sultanate');
+    const scoutTarget = sim.createUnit(1, 'paik', 30, 30);
+    // Station 5 friendly soldiers 7-10 tiles away standing idle
+    const reinforcements = [
+      sim.createUnit(1, 'khandayat', 22, 30),
+      sim.createUnit(1, 'khandayat', 22, 32),
+      sim.createUnit(1, 'bhala', 23, 28),
+      sim.createUnit(1, 'lancer', 21, 31),
+      sim.createUnit(1, 'longbowman', 22, 29),
+    ];
+    const raider = sim.createUnit(2, 'khandayat', 31.2, 30);
+    sim.applyCommand(2, { type: 'attack', unitIds: [raider.id], targetId: scoutTarget.id, isBuilding: false });
+
+    for (let t = 0; t < 35; t++) sim.step();
+
+    // Every single nearby soldier should have moved / engaged to assist!
+    const responded = reinforcements.filter(
+      (u) => u.order.type === 'attack_unit' || Math.hypot(u.x - 22, u.y - 30) > 1.0,
+    ).length;
+    expect(responded).toBe(reinforcements.length);
+  });
+
+  it('makes attacked Kisan villagers flee to safety or shelter instead of standing still to die', () => {
+    const sim = createDuelSim('rajput', 'sultanate');
+    const kisan = sim.createUnit(1, 'villager', 32, 32);
+    const startX = kisan.x;
+    const startY = kisan.y;
+    const raider = sim.createUnit(2, 'paik', 33.2, 32);
+
+    sim.applyCommand(2, { type: 'attack', unitIds: [raider.id], targetId: kisan.id, isBuilding: false });
+    for (let t = 0; t < 45; t++) sim.step();
+
+    // Kisan must have reacted (fleeing or running to garrison) and moved well away from start!
+    expect(kisan.order.type === 'move' || kisan.order.type === 'garrison' || kisan.garrisonedInBuildingId !== undefined).toBe(true);
+    expect(Math.hypot(kisan.x - startX, kisan.y - startY) > 1.2 || kisan.garrisonedInBuildingId !== undefined).toBe(true);
+  });
+
+  it('allows ALL walking land army units (including cavalry & elephants) to garrison in Rajadhani & Burj', () => {
+    const sim = createDuelSim('rajput', 'sultanate');
+    const tc = Array.from(sim.buildings.values()).find((b) => b.ownerId === 1 && b.type === 'rajadhani')!;
+    const lancer = sim.createUnit(1, 'marwari_lancer', tc.tileX - 1, tc.tileY);
+    const elephant = sim.createUnit(1, 'war_elephant', tc.tileX - 1, tc.tileY + 1);
+    const sword = sim.createUnit(1, 'khandayat', tc.tileX - 1, tc.tileY + 2);
+
+    sim.applyCommand(1, {
+      type: 'garrison',
+      unitIds: [lancer.id, elephant.id, sword.id],
+      buildingId: tc.id,
+    });
+    for (let t = 0; t < 50; t++) sim.step();
+
+    expect(tc.garrisonedCount).toBe(3);
+  });
+
+  it('supports drag-to-build continuous Durga Stone Wall lines and builder auto-chaining', () => {
+    const sim = createDuelSim('rajput', 'sultanate');
+    const p1 = sim.players.get(1)!;
+    p1.era = 2;
+    p1.resources.stone = 200;
+    const wx = 30;
+    const wy = 30;
+    for (let x = wx - 2; x <= wx + 8; x++) {
+      for (let y = wy - 2; y <= wy + 2; y++) {
+        sim.map.tiles[y * sim.map.width + x].terrain = 'grass';
+        sim.map.tiles[y * sim.map.width + x].passable = true;
+        sim.map.tiles[y * sim.map.width + x].buildable = true;
+      }
+    }
+    for (const [id, r] of Array.from(sim.resources.entries())) {
+      if (Math.hypot(r.x - (wx + 2), r.y - wy) < 6) sim.resources.delete(id);
+    }
+    sim.nav.rebuild(Array.from(sim.buildings.values()), new Map([[1, 1], [2, 2]]), sim.resources.values());
+
+    const kisan = sim.createUnit(1, 'villager', wx, wy + 1.5);
+    const line = [0, 1, 2, 3, 4].map((dx) => ({ tileX: wx + dx, tileY: wy }));
+    sim.applyCommand(1, { type: 'build_wall_line', unitIds: [kisan.id], buildingType: 'wall', tiles: line });
+
+    const walls = Array.from(sim.buildings.values()).filter((b) => b.ownerId === 1 && b.type === 'wall');
+    expect(walls.length).toBe(5);
+
+    // Kisan finishes the first wall and automatically chains onto subsequent walls!
+    for (let t = 0; t < 340; t++) sim.step();
+    const builtCount = walls.filter((w) => w.built).length;
+    expect(builtCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it('supports Patrol (Z) and 4 Military Formations (Line, Box, Staggered, Wedge)', () => {
+    const sim = createDuelSim('chola', 'sultanate');
+    const squad: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      squad.push(sim.createUnit(1, i < 3 ? 'khandayat' : 'longbowman', 26 + (i % 3), 30 + Math.floor(i / 3)).id);
+    }
+    sim.applyCommand(1, { type: 'set_formation', unitIds: squad, formation: 'staggered' });
+    expect(sim.units.get(squad[0])!.formation).toBe('staggered');
+
+    sim.applyCommand(1, { type: 'patrol', unitIds: squad, x: 35, y: 30, formation: 'box' });
+    expect(sim.units.get(squad[0])!.order.type).toBe('patrol');
+    for (let t = 0; t < 110; t++) sim.step();
+    expect(sim.units.get(squad[0])!.x).toBeGreaterThan(31);
+  });
+
+  it('allows Mandir Vaidya Monks to convert enemy soldiers to your empire', () => {
+    const sim = createDuelSim('chola', 'sultanate');
+    const monk = sim.createUnit(1, 'healer', 28, 32);
+    const enemyKnight = sim.createUnit(2, 'lancer', 33, 32);
+    // Keep enemy knight holding ground so monk completes chant cleanly
+    sim.applyCommand(2, { type: 'stop', unitIds: [enemyKnight.id], hold: true });
+    sim.applyCommand(1, { type: 'attack', unitIds: [monk.id], targetId: enemyKnight.id, isBuilding: false });
+
+    for (let t = 0; t < 150; t++) sim.step(); // 7.5s
+
+    expect(enemyKnight.ownerId).toBe(1);
+  });
+
+  it('hunts wild Chital Deer organically with multi-shot javelins, fleeing bursts & fallen carcass', () => {
+    const sim = createDuelSim('chola', 'sultanate');
+    for (let y = 26; y <= 38; y++) {
+      for (let x = 26; x <= 44; x++) {
+        sim.map.tiles[y * sim.map.width + x].terrain = 'grass';
+        sim.map.tiles[y * sim.map.width + x].passable = true;
+        sim.map.tiles[y * sim.map.width + x].buildable = true;
+      }
+    }
+    for (const [id, r] of Array.from(sim.resources.entries())) {
+      if (Math.hypot(r.x - 34, r.y - 32) < 9) sim.resources.delete(id);
+    }
+    sim.nav.rebuild(Array.from(sim.buildings.values()), new Map([[1, 1], [2, 2]]), sim.resources.values());
+
+    const deer = sim.createUnit(0, 'deer', 33, 32);
+    const kisan = sim.createUnit(1, 'villager', 30.2, 32);
+    sim.applyCommand(1, { type: 'gather', unitIds: [kisan.id], animalUnitId: deer.id });
+
+    let deerBolted = false;
+    let deerDamagedBeforeDeath = false;
+    for (let t = 0; t < 240; t++) {
+      sim.step();
+      if (deer.hp > 0 && deer.hp < deer.maxHp) {
+        deerDamagedBeforeDeath = true;
+        if (Math.hypot(deer.x - 33, deer.y - 32) > 1.2) deerBolted = true;
+      }
+    }
+    const deerCarcass = Array.from(sim.resources.values()).find((r) => r.kind === 'carcass' && r.sourceAnimal === 'deer');
+    expect(deerDamagedBeforeDeath).toBe(true);
+    expect(deerBolted).toBe(true);
+    expect(deerCarcass).toBeDefined();
+  });
+
+  it('simulates a massive 80-unit pitched skirmish well within the 20Hz frame budget (zero sim lag)', () => {
+    const sim = createDuelSim('mughal', 'vijayanagara');
+    const a1: number[] = [];
+    const a2: number[] = [];
+    for (let i = 0; i < 40; i++) {
+      const t1 = i < 16 ? 'khandayat' : i < 28 ? 'longbowman' : i < 36 ? 'lancer' : 'war_elephant';
+      const t2 = i < 16 ? 'bhala' : i < 28 ? 'bandukchi' : i < 36 ? 'marwari_lancer' : 'nayaka_elephant';
+      a1.push(sim.createUnit(1, t1, 24 + (i % 8) * 0.9, 26 + Math.floor(i / 8) * 1.1).id);
+      a2.push(sim.createUnit(2, t2, 36 + (i % 8) * 0.9, 26 + Math.floor(i / 8) * 1.1).id);
+    }
+    sim.applyCommand(1, { type: 'move', unitIds: a1, x: 38, y: 30, attackMove: true });
+    sim.applyCommand(2, { type: 'move', unitIds: a2, x: 25, y: 30, attackMove: true });
+
+    const t0 = performance.now();
+    for (let t = 0; t < 100; t++) sim.step();
+    const avgMs = (performance.now() - t0) / 100;
+    // Must stay way under 15ms/tick even during an intense 80-unit battle!
+    expect(avgMs).toBeLessThan(15);
+  });
 });

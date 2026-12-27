@@ -132,6 +132,17 @@ export const TECHS: Record<TechId, TechDefinition> = {
     description:
       'Trained Vaidyas and Hakims keep veteran armies fighting through prolonged sieges and campaigns.',
   },
+  dharma_devotion: {
+    id: 'dharma_devotion',
+    name: 'Bhakti & Dharma Devotion',
+    era: 3,
+    building: 'mandir',
+    cost: { food: 0, wood: 0, gold: 165, stone: 0 },
+    researchTime: 30,
+    shortEffect: '+35% Faster Conversion, +2 Monk Range & +20 Monk HP',
+    description:
+      'Deep spiritual discipline empowers Mandir Vaidya Monks to persuade enemy warriors and elephants from greater distance.',
+  },
   saltpeter_corning: {
     id: 'saltpeter_corning',
     name: 'Bengal Saltpeter Corning',

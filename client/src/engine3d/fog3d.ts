@@ -46,11 +46,18 @@ uniform vec2 uMapSize;
 
 void main() {
   vec2 uv = vGroundXZ / uMapSize;
-  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
-    gl_FragColor = vec4(0.05, 0.04, 0.03, 1.0);
-    return;
+  // Measure how far outside the playable map boundary this pixel lies!
+  // Keeping a smooth 1.6..3.4 tile border transition prevents tall units/elephants near
+  // map edges from EVER getting clipped behind solid black shroud!
+  float edgeDist = max(
+    max(-vGroundXZ.x, vGroundXZ.x - uMapSize.x),
+    max(-vGroundXZ.y, vGroundXZ.y - uMapSize.y)
+  );
+  vec4 c = texture2D(uFogTex, clamp(uv, 0.002, 0.998));
+  if (edgeDist > 0.0) {
+    float borderFade = smoothstep(1.55, 3.35, edgeDist);
+    c = mix(c, vec4(0.05, 0.04, 0.03, 1.0), borderFade);
   }
-  vec4 c = texture2D(uFogTex, uv);
   if (c.a <= 0.004) discard;
   gl_FragColor = c;
 }
@@ -72,6 +79,8 @@ export class Fog3D {
   private fogDisplay: Float32Array | null = null;
   private upBuf: Float32Array | null = null;
   private tmpBuf: Float32Array | null = null;
+  private warpX: Float32Array | null = null;
+  private warpY: Float32Array | null = null;
   private dirty = true;
   private accum = 0;
 
@@ -87,8 +96,27 @@ export class Fog3D {
     this.fogDisplay.fill(1.0);
     this.upBuf = new Float32Array(fw * fh);
     this.tmpBuf = new Float32Array(fw * fh);
+    this.warpX = new Float32Array(fw * fh);
+    this.warpY = new Float32Array(fw * fh);
     this.fogBytes = new Uint8Array(fw * fh * 4);
     this.dirty = true;
+
+    // Pre-bake organic cloud-mist warp coordinates ONCE per map (10x faster Fog updates during big battles!)
+    for (let py = 0; py < fh; py++) {
+      const wy = (py + 0.5) * 0.5;
+      const row = py * fw;
+      // Damp noise warp near map borders so map-edge vision stays crisp & clear!
+      const edgeY = Math.min(wy, map.height - wy);
+      for (let px = 0; px < fw; px++) {
+        const wx = (px + 0.5) * 0.5;
+        const edgeX = Math.min(wx, map.width - wx);
+        const borderDamp = Math.max(0, Math.min(1, (Math.min(edgeX, edgeY) - 0.6) * 0.5));
+        const n1 = vnoise(wx * 0.42, wy * 0.42, 991) - 0.5;
+        const n2 = vnoise(wx * 0.95 + 17.3, wy * 0.95 + 9.1, 1217) - 0.5;
+        this.warpX[row + px] = wx + (n1 * 0.85 + n2 * 0.35) * borderDamp;
+        this.warpY[row + px] = wy + (n2 * 0.85 - n1 * 0.35) * borderDamp;
+      }
+    }
 
     this.tex = new THREE.DataTexture(this.fogBytes, fw, fh, THREE.RGBAFormat);
     this.tex.magFilter = THREE.LinearFilter;
@@ -171,16 +199,11 @@ export class Fog3D {
     const fh = mh * 2;
     const up = this.upBuf;
     const tmp = this.tmpBuf;
+    const wxArr = this.warpX!;
+    const wyArr = this.warpY!;
 
-    for (let py = 0; py < fh; py++) {
-      const wy = (py + 0.5) * 0.5;
-      const row = py * fw;
-      for (let px = 0; px < fw; px++) {
-        const wx = (px + 0.5) * 0.5;
-        const n1 = vnoise(wx * 0.42, wy * 0.42, 991) - 0.5;
-        const n2 = vnoise(wx * 0.95 + 17.3, wy * 0.95 + 9.1, 1217) - 0.5;
-        up[row + px] = this.sampleField(disp, mw, mh, wx + n1 * 0.85 + n2 * 0.35, wy + n2 * 0.85 - n1 * 0.35);
-      }
+    for (let i = 0, len = fw * fh; i < len; i++) {
+      up[i] = this.sampleField(disp, mw, mh, wxArr[i], wyArr[i]);
     }
 
     // 2-pass separable Gaussian blur

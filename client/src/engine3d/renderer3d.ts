@@ -60,10 +60,15 @@ export class Renderer3D {
   private seenEffects = new Set<number>();
   private orderIndicators: OrderIndicator3D[] = [];
   private animTime = 0;
-  private shakeIntensity = 0;
 
-  // 3D ground-ghost mesh for building placement preview & grounded 3D building selection ring!
+  // 3D ground-ghost mesh + crisp red/green wireframe outline for building & dragged wall line previews!
   private ghostMesh: THREE.Mesh;
+  private ghostOutline: THREE.LineSegments;
+  private wallGhostGroup = new THREE.Group();
+  private wallGhostPool: THREE.Mesh[] = [];
+  private wallGhostGeom = new THREE.BoxGeometry(0.94, 0.32, 0.94);
+  private wallValidMat = new THREE.MeshBasicMaterial({ color: '#5df07d', transparent: true, opacity: 0.56 });
+  private wallInvalidMat = new THREE.MeshBasicMaterial({ color: '#ff3636', transparent: true, opacity: 0.68 });
   private bldSelectMesh: THREE.LineLoop;
 
   constructor(glCanvas: HTMLCanvasElement) {
@@ -73,7 +78,8 @@ export class Renderer3D {
       powerPreference: 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // Cap 3D WebGL pixel ratio at 1.5x (cuts Retina GPU fragment load by ~44% during large skirmishes while keeping 2D HUD at 2x!)
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -103,11 +109,19 @@ export class Renderer3D {
     this.scene.add(this.fog.group);
 
     this.ghostMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(1, 0.16, 1),
-      new THREE.MeshBasicMaterial({ color: '#73f08a', transparent: true, opacity: 0.42 }),
+      new THREE.BoxGeometry(1, 0.24, 1),
+      new THREE.MeshBasicMaterial({ color: '#6ef288', transparent: true, opacity: 0.48 }),
     );
     this.ghostMesh.visible = false;
     this.scene.add(this.ghostMesh);
+
+    this.ghostOutline = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(1.02, 0.30, 1.02)),
+      new THREE.LineBasicMaterial({ color: '#7dff9a', transparent: true, opacity: 0.95 }),
+    );
+    this.ghostOutline.visible = false;
+    this.scene.add(this.ghostOutline);
+    this.scene.add(this.wallGhostGroup);
 
     const fPts = [
       new THREE.Vector3(-0.54, 0, -0.54),
@@ -168,15 +182,9 @@ export class Renderer3D {
     this.animTime += dtSec;
     if (snapshot.fog) this.lastFog = snapshot.fog;
 
-    // Smooth camera micro-shake decay on cannon/elephant impacts
-    if (this.shakeIntensity > 0.05) {
-      cam.shakeX = (Math.random() - 0.5) * this.shakeIntensity * 2;
-      cam.shakeY = (Math.random() - 0.5) * this.shakeIntensity * 2;
-      this.shakeIntensity = Math.max(0, this.shakeIntensity - dtSec * 18);
-    } else {
-      cam.shakeX = 0;
-      cam.shakeY = 0;
-    }
+    // Keep camera 100% rock-steady during skirmishes (ZERO jarring screen shake!)
+    cam.shakeX = 0;
+    cam.shakeY = 0;
 
     // 1. Ensure 3D terrain, physics water & mist fog match active map!
     this.terrain.ensureMap(map);
@@ -190,52 +198,58 @@ export class Renderer3D {
     const playersById = new Map<number, PlayerState>();
     for (const p of snapshot.players) playersById.set(p.id, p);
 
-    // 3. Process newly arrived combat/economy/water effects once!
+    // 3. Process newly arrived combat/economy/water effects once (skip offscreen particles for 60 FPS skirmishes!)
     for (const fx of snapshot.effects) {
       if (this.seenEffects.has(fx.id)) continue;
       this.seenEffects.add(fx.id);
+      const distCam = Math.hypot(fx.x - cam.worldX, fx.y - cam.worldY);
+      const nearCam = distCam < 24;
       const h = this.terrain.sampleHeight(fx.x, fx.y);
       if (fx.kind === 'slash') {
-        this.vfx.emitCombatSparks(fx.x, h, fx.y, 7);
-        if (Math.hypot(fx.x - cam.worldX, fx.y - cam.worldY) < 18) {
-          const pan = Math.max(-0.85, Math.min(0.85, (fx.x - cam.worldX - (fx.y - cam.worldY)) * 0.06));
-          soundEngine.play('sword', pan);
+        if (nearCam) {
+          this.vfx.emitCombatSparks(fx.x, h, fx.y, 4);
+          if (distCam < 18) {
+            const pan = Math.max(-0.85, Math.min(0.85, (fx.x - cam.worldX - (fx.y - cam.worldY)) * 0.06));
+            soundEngine.play('sword', pan);
+          }
         }
+      } else if (fx.kind === 'blood_splat') {
+        if (nearCam) this.vfx.emitBloodBurst(fx.x, h, fx.y, 3, false);
       } else if (fx.kind === 'muzzle_flash') {
-        this.vfx.emitGunpowderSmoke(fx.x, h, fx.y, fx.radius > 0.8);
-        if (fx.radius > 0.8 && Math.hypot(fx.x - cam.worldX, fx.y - cam.worldY) < 22) {
-          this.shakeIntensity = Math.max(this.shakeIntensity, 4.0);
-        }
+        if (nearCam) this.vfx.emitGunpowderSmoke(fx.x, h, fx.y, fx.radius > 0.8);
       } else if (fx.kind === 'explosion' || fx.kind === 'baan_fire') {
-        this.vfx.emitGunpowderSmoke(fx.x, h, fx.y, true);
-        this.vfx.emitCombatSparks(fx.x, h, fx.y, 12, '#ff9832');
-        this.water.injectImpulse(fx.x, fx.y, 0.72, 1.45);
-        if (Math.hypot(fx.x - cam.worldX, fx.y - cam.worldY) < 24) {
-          this.shakeIntensity = Math.max(this.shakeIntensity, 5.2);
+        if (nearCam) {
+          this.vfx.emitGunpowderSmoke(fx.x, h, fx.y, true);
+          this.vfx.emitCombatSparks(fx.x, h, fx.y, 8, '#ff9832');
         }
+        this.water.injectImpulse(fx.x, fx.y, 0.65, 1.35);
       } else if (fx.kind === 'water_splash') {
-        this.water.injectImpulse(fx.x, fx.y, 0.45, 1.1);
+        this.water.injectImpulse(fx.x, fx.y, 0.42, 1.05);
       } else if (fx.kind === 'wood_chips') {
-        this.vfx.emitCombatSparks(fx.x, h, fx.y, 5, '#d49a52');
-        this.vfx.emitLeafBurst(fx.x, h, fx.y, 4, false);
+        if (nearCam) {
+          this.vfx.emitCombatSparks(fx.x, h, fx.y, 4, '#d49a52');
+          this.vfx.emitLeafBurst(fx.x, h, fx.y, 3, false);
+        }
       } else if (fx.kind === 'tree_fall') {
-        this.vfx.emitLeafBurst(fx.x, h, fx.y, 14, true);
-        this.vfx.emitMovementDust(fx.x, h, fx.y, 1.25, this.getTerrainAt(map, fx.x, fx.y), 0, 0);
+        if (nearCam) {
+          this.vfx.emitLeafBurst(fx.x, h, fx.y, 10, true);
+          this.vfx.emitMovementDust(fx.x, h, fx.y, 1.15, this.getTerrainAt(map, fx.x, fx.y), 0, 0);
+        }
       } else if (fx.kind === 'mine_sparks') {
-        this.vfx.emitCombatSparks(fx.x, h, fx.y, 7, fx.color);
+        if (nearCam) this.vfx.emitCombatSparks(fx.x, h, fx.y, 5, fx.color);
       } else if (fx.kind === 'unit_death') {
         const uType = (fx.label ?? '').split('|')[0] as keyof typeof UNITS;
         const uDef = UNITS[uType];
         if (uDef?.domain === 'water') {
-          this.vfx.emitGunpowderSmoke(fx.x, WATER_Y, fx.y, true);
-          this.water.injectImpulse(fx.x, fx.y, 0.85, 1.8);
+          if (nearCam) this.vfx.emitGunpowderSmoke(fx.x, WATER_Y, fx.y, true);
+          this.water.injectImpulse(fx.x, fx.y, 0.78, 1.65);
         } else if (uDef?.branch === 'gajabala') {
-          this.vfx.emitMovementDust(fx.x, h, fx.y, 2.0, this.getTerrainAt(map, fx.x, fx.y), 0, 0);
-          if (Math.hypot(fx.x - cam.worldX, fx.y - cam.worldY) < 22) {
-            this.shakeIntensity = Math.max(this.shakeIntensity, 4.4);
+          if (nearCam) {
+            this.vfx.emitMovementDust(fx.x, h, fx.y, 1.8, this.getTerrainAt(map, fx.x, fx.y), 0, 0);
+            this.vfx.emitBloodBurst(fx.x, h, fx.y, 6, true);
           }
-        } else {
-          this.vfx.emitCombatSparks(fx.x, h, fx.y, 5, '#c43228');
+        } else if (uDef?.branch !== 'yantra') {
+          if (nearCam) this.vfx.emitBloodBurst(fx.x, h, fx.y, 5, true);
         }
       }
     }
@@ -295,20 +309,51 @@ export class Renderer3D {
     this.vfx.syncProjectilesAndEffects(snapshot.projectiles, snapshot.effects, this.terrain, map, snapshot.timeSec, dtSec);
     this.fog.update(this.lastFog, dtSec);
 
-    // 3D Building placement ghost footprint
-    if (overlay.buildPlacement) {
+    // 3D Multi-Tile Dragged Wall Line Preview OR Single Building Placement Ghost (Bright Red + Wireframe when blocked!)
+    const wallLine = overlay.wallLinePreview;
+    if (wallLine && wallLine.length > 0) {
+      this.ghostMesh.visible = false;
+      this.ghostOutline.visible = false;
+      this.wallGhostGroup.visible = true;
+      while (this.wallGhostPool.length < wallLine.length) {
+        const m = new THREE.Mesh(this.wallGhostGeom, this.wallValidMat);
+        this.wallGhostPool.push(m);
+        this.wallGhostGroup.add(m);
+      }
+      for (let i = 0; i < this.wallGhostPool.length; i++) {
+        const m = this.wallGhostPool[i];
+        if (i < wallLine.length) {
+          const wt = wallLine[i];
+          const cx = wt.tileX + 0.5;
+          const cz = wt.tileY + 0.5;
+          m.visible = true;
+          m.position.set(cx, this.terrain.sampleHeight(cx, cz) + 0.16, cz);
+          m.material = wt.valid ? this.wallValidMat : this.wallInvalidMat;
+        } else {
+          m.visible = false;
+        }
+      }
+    } else if (overlay.buildPlacement) {
+      this.wallGhostGroup.visible = false;
       const def = BUILDINGS[overlay.buildPlacement.buildingType];
       const cx = overlay.buildPlacement.tileX + def.size * 0.5;
       const cz = overlay.buildPlacement.tileY + def.size * 0.5;
-      const h = def.isDock ? WATER_Y + 0.08 : this.terrain.sampleHeight(cx, cz) + 0.08;
+      const h = def.isDock ? WATER_Y + 0.12 : this.terrain.sampleHeight(cx, cz) + 0.12;
       this.ghostMesh.visible = true;
       this.ghostMesh.position.set(cx, h, cz);
       this.ghostMesh.scale.set(def.size * 0.96, 1, def.size * 0.96);
-      (this.ghostMesh.material as THREE.MeshBasicMaterial).color.set(
-        overlay.buildPlacement.valid ? '#6ef288' : '#ff5252',
-      );
+      const valid = overlay.buildPlacement.valid;
+      (this.ghostMesh.material as THREE.MeshBasicMaterial).color.set(valid ? '#5df07d' : '#ff3030');
+      (this.ghostMesh.material as THREE.MeshBasicMaterial).opacity = valid ? 0.46 : 0.66;
+
+      this.ghostOutline.visible = true;
+      this.ghostOutline.position.set(cx, h + 0.03, cz);
+      this.ghostOutline.scale.set(def.size * 0.98, 1, def.size * 0.98);
+      (this.ghostOutline.material as THREE.LineBasicMaterial).color.set(valid ? '#9affaf' : '#ff6b6b');
     } else {
       this.ghostMesh.visible = false;
+      this.ghostOutline.visible = false;
+      this.wallGhostGroup.visible = false;
     }
 
     // Grounded 3D selection/hover outline hugging the terrain around selected/hovered building!
@@ -589,6 +634,40 @@ export class Renderer3D {
       ctx.restore();
     }
 
+    // F2. Crisp Placement Status / Dragged Wall Cost Label near cursor!
+    if (overlay.mouseScreen) {
+      if (overlay.wallLinePreview && overlay.wallLinePreview.length > 0) {
+        const validCnt = overlay.wallLinePreview.filter((w) => w.valid).length;
+        const blockedCnt = overlay.wallLinePreview.length - validCnt;
+        const label =
+          validCnt > 0
+            ? `Durga Wall ×${validCnt} (${validCnt * 12} Stone)${blockedCnt > 0 ? ` · ${blockedCnt} blocked` : ''}`
+            : '✕ Blocked — Cannot build wall here';
+        ctx.save();
+        ctx.font = '700 12px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        const lx = Math.min(overlay.mouseScreen.x + 18, cam.viewWidth - 240);
+        const ly = Math.max(56, overlay.mouseScreen.y - 14);
+        ctx.strokeStyle = 'rgba(10, 7, 4, 0.95)';
+        ctx.lineWidth = 3.2;
+        ctx.strokeText(label, lx, ly);
+        ctx.fillStyle = validCnt > 0 ? '#ffe066' : '#ff5e5e';
+        ctx.fillText(label, lx, ly);
+        ctx.restore();
+      } else if (overlay.buildPlacement && !overlay.buildPlacement.valid) {
+        const lx = Math.min(overlay.mouseScreen.x + 18, cam.viewWidth - 200);
+        const ly = Math.max(56, overlay.mouseScreen.y - 14);
+        ctx.save();
+        ctx.font = '700 12px system-ui, sans-serif';
+        ctx.strokeStyle = 'rgba(10, 7, 4, 0.95)';
+        ctx.lineWidth = 3.2;
+        ctx.strokeText('✕ Blocked — Cannot Build Here', lx, ly);
+        ctx.fillStyle = '#ff5e5e';
+        ctx.fillText('✕ Blocked — Cannot Build Here', lx, ly);
+        ctx.restore();
+      }
+    }
+
     // G. Hover Context Tooltip
     this.drawHoverTooltip(ctx, snapshot, playersById, viewerPlayerId, overlay, baolis);
     void map;
@@ -768,6 +847,13 @@ export class Renderer3D {
     this.vfx.dispose();
     this.fog.dispose();
     this.env.dispose();
+    this.wallGhostGeom.dispose();
+    this.wallValidMat.dispose();
+    this.wallInvalidMat.dispose();
+    this.ghostMesh.geometry.dispose();
+    (this.ghostMesh.material as THREE.Material).dispose();
+    this.ghostOutline.geometry.dispose();
+    (this.ghostOutline.material as THREE.Material).dispose();
     this.renderer.dispose();
   }
 }

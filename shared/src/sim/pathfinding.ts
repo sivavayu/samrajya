@@ -1,4 +1,4 @@
-import type { BuildingState, MapGrid, ResourceNode, UnitState, Vec2 } from '../types.js';
+import type { BuildingState, FormationType, MapGrid, ResourceNode, UnitState, Vec2 } from '../types.js';
 import { BUILDINGS } from '../data/buildings.js';
 import { UNITS } from '../data/units.js';
 
@@ -892,6 +892,7 @@ export class NavigationGrid {
     destY: number,
     team: number,
     domain: NavDomain = 'land',
+    formation: FormationType = 'line',
   ): Map<number, Vec2> {
     const out = new Map<number, Vec2>();
     if (units.length === 0) return out;
@@ -944,11 +945,64 @@ export class NavigationGrid {
       return a.id - b.id;
     });
 
-    const cols = Math.max(2, Math.min(8, Math.ceil(Math.sqrt(sorted.length * 1.45))));
-    const rows = Math.ceil(sorted.length / cols);
-
+    const n = sorted.length;
     const claimed: Vec2[] = [];
-    for (let i = 0; i < sorted.length; i++) {
+
+    const localCoords: Array<{ lat: number; dep: number }> = [];
+    if (formation === 'box') {
+      const side = Math.max(2, Math.ceil(Math.sqrt(n)));
+      const perim: Array<{ lat: number; dep: number }> = [];
+      const core: Array<{ lat: number; dep: number }> = [];
+      for (let r = 0; r < side; r++) {
+        for (let c = 0; c < side; c++) {
+          const lat = (c - (side - 1) * 0.5) * 1.24;
+          const dep = ((side - 1) * 0.5 - r) * 1.24;
+          const isEdge = r === 0 || r === side - 1 || c === 0 || c === side - 1;
+          if (isEdge) perim.push({ lat, dep });
+          else core.push({ lat, dep });
+        }
+      }
+      const combined = [...perim, ...core];
+      for (let i = 0; i < n; i++) {
+        localCoords.push(combined[i] ?? { lat: 0, dep: 0 });
+      }
+    } else if (formation === 'wedge') {
+      let placed = 0;
+      let row = 0;
+      while (placed < n) {
+        const slotsInRow = row === 0 ? 1 : row * 2;
+        const countHere = Math.min(slotsInRow, n - placed);
+        for (let k = 0; k < countHere; k++) {
+          const frac = countHere === 1 ? 0 : k / (countHere - 1) - 0.5;
+          const halfWidth = Math.max(0.7, row * 1.25);
+          localCoords.push({
+            lat: frac * 2 * halfWidth,
+            dep: 2.2 - row * 1.25,
+          });
+        }
+        placed += countHere;
+        row++;
+      }
+    } else {
+      const isStaggered = formation === 'staggered';
+      const cols = isStaggered
+        ? Math.max(3, Math.min(8, Math.ceil(Math.sqrt(n * 1.65))))
+        : Math.max(3, Math.min(10, Math.ceil(Math.sqrt(n * 2.2))));
+      const rows = Math.ceil(n / cols);
+      const baseSpacing = isStaggered ? 2.05 : 1.18;
+      for (let i = 0; i < n; i++) {
+        const row = Math.floor(i / cols);
+        const col = i % cols;
+        const rowCount = Math.min(cols, n - row * cols);
+        const staggerShift = isStaggered && (row & 1) === 1 ? baseSpacing * 0.45 : 0;
+        localCoords.push({
+          lat: (col - (rowCount - 1) * 0.5) * baseSpacing + staggerShift,
+          dep: ((rows - 1) * 0.42 - row) * (isStaggered ? 1.85 : 1.22),
+        });
+      }
+    }
+
+    for (let i = 0; i < n; i++) {
       const u = sorted[i];
       const def = UNITS[u.type];
       const uDom: NavDomain = def.domain ?? domain;
@@ -960,18 +1014,14 @@ export class NavigationGrid {
         ? destY
         : goalCenter.y + 0.5;
 
-      const row = Math.floor(i / cols);
-      const col = i % cols;
-      const rowCount = Math.min(cols, sorted.length - row * cols);
-      const spacing = def.radius >= 0.55 ? 1.55 : 1.16;
-
-      const lateral = (col - (rowCount - 1) / 2) * spacing;
-      const depth = ((rows - 1) * 0.42 - row) * spacing;
+      const scaleMult = def.radius >= 0.55 ? 1.26 : 1.0;
+      const lateral = localCoords[i].lat * scaleMult;
+      const depth = localCoords[i].dep * scaleMult;
 
       const rawX = Math.max(1, Math.min(this.width - 2, anchorX + rightX * lateral + fwdX * depth));
       const rawY = Math.max(1, Math.min(this.height - 2, anchorY + rightY * lateral + fwdY * depth));
 
-      const slot = this.findUniqueWalkableSlot(rawX, rawY, team, claimed, def.radius * 1.7 + 0.2, uDom);
+      const slot = this.findUniqueWalkableSlot(rawX, rawY, team, claimed, def.radius * 1.65 + 0.18, uDom);
       claimed.push(slot);
       out.set(u.id, slot);
     }

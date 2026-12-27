@@ -29,6 +29,7 @@ import { GameView } from './ui/GameView';
 import { CivCrest } from './ui/HudIcons';
 import { LobbyView } from './ui/LobbyView';
 import { ScenarioModal } from './ui/ScenarioModal';
+import { TechTreeModal } from './ui/TechTreeModal';
 
 type Screen = 'menu' | 'lobby' | 'game';
 
@@ -52,6 +53,7 @@ export const App: React.FC = () => {
   const [screen, setScreen] = useState<Screen>('menu');
   const [menuTab, setMenuTab] = useState<'skirmish' | 'scenarios' | 'multiplayer'>('skirmish');
   const [codexOpen, setCodexOpen] = useState(false);
+  const [techTreeOpen, setTechTreeOpen] = useState(false);
   const [activeScenarioModal, setActiveScenarioModal] = useState<ScenarioDefinition | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -288,6 +290,12 @@ export const App: React.FC = () => {
   };
 
   if (screen === 'game' && mapGrid && snapshot) {
+    const activePlayer = snapshot.players.find((p) => p.id === playerId);
+    const builtTypes = new Set(
+      snapshot.buildings
+        .filter((b) => b.ownerId === playerId && b.built)
+        .map((b) => b.type),
+    );
     return (
       <>
         <GameView
@@ -299,10 +307,19 @@ export const App: React.FC = () => {
           chat={chat}
           onCommand={(cmd) => netRef.current?.sendCommand(cmd)}
           onSendChat={(text) => netRef.current?.sendWs({ type: 'chat', text })}
-          onOpenCodex={() => setCodexOpen(true)}
+          onOpenCodex={() => setCodexOpen((v) => !v)}
+          onOpenTechTree={() => setTechTreeOpen((v) => !v)}
           onExitToMenu={exitToMenu}
         />
         {codexOpen && <CodexModal onClose={() => setCodexOpen(false)} />}
+        {techTreeOpen && (
+          <TechTreeModal
+            initialCiv={activePlayer?.civ ?? selectedCiv}
+            activePlayer={activePlayer}
+            builtTypes={builtTypes}
+            onClose={() => setTechTreeOpen(false)}
+          />
+        )}
       </>
     );
   }
@@ -357,6 +374,9 @@ export const App: React.FC = () => {
               maxLength={22}
             />
           </div>
+          <button className="btn-secondary" onClick={() => setTechTreeOpen(true)}>
+            Tech Tree
+          </button>
           <button className="btn-secondary" onClick={() => setCodexOpen(true)}>
             📜 Historical Codex
           </button>
@@ -681,6 +701,9 @@ export const App: React.FC = () => {
       )}
 
       {codexOpen && <CodexModal onClose={() => setCodexOpen(false)} />}
+      {techTreeOpen && (
+        <TechTreeModal initialCiv={selectedCiv} onClose={() => setTechTreeOpen(false)} />
+      )}
       {activeScenarioModal && (
         <ScenarioModal
           scenario={activeScenarioModal}
