@@ -504,7 +504,7 @@ export const App: React.FC = () => {
                 </div>
                 <h3>🌱 The Royal Path — Learn Sāmrājya</h3>
                 <p className="small muted">
-                  5 guided story campaigns inspired by Age of Empires II. Learn herding, irrigation, naval fleets, Wootz Steel, Relics, Castles, Town Bell, Topkhana artillery, and raising the Taj Mahal!
+                  5 guided story campaigns teaching every classic RTS pillar: herding, irrigation, naval fleets, Wootz Steel, Relics, Castles, Town Bell, Topkhana artillery, and raising the Taj Mahal!
                 </p>
               </button>
 

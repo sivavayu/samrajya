@@ -1451,7 +1451,7 @@ select:focus {
   padding: 12px 14px;
 }
 
-/* === UNIFIED AoE II-STYLE CIVILIZATION TECHNOLOGY TREE MODAL === */
+/* === UNIFIED VISUAL CIVILIZATION TECHNOLOGY TREE MODAL === */
 .techtree-panel {
   max-width: 1380px;
   width: min(96vw, 1380px);
@@ -1514,8 +1514,9 @@ select:focus {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f3ead8;
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 6px;
   padding: 5px 9px;
   font-size: 11.5px;
@@ -1523,9 +1524,19 @@ select:focus {
   cursor: pointer;
 }
 
+.techtree-civ-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
 .techtree-civ-btn.active {
-  background: rgba(212, 160, 55, 0.24);
-  color: var(--gold-bright);
+  background: rgba(212, 160, 55, 0.28);
+  color: #ffe8a3;
+  box-shadow: inset 0 0 0 1px rgba(255, 224, 130, 0.35);
+}
+
+.techtree-civ-btn.active span {
+  color: #ffe8a3;
 }
 
 .techtree-legend {
@@ -1627,29 +1638,45 @@ select:focus {
   color: #fff;
 }
 
-/* Connected AoE II-Style Tree Viewport */
+/* Unified 2D Scrollable Tech Tree Viewport (Sticky Era Rail + Sticky Branch Headers, Zero Clipping!) */
 .techtree-viewport {
-  display: flex;
+  position: relative;
   flex: 1;
   min-height: 360px;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: auto;
   border: 1px solid rgba(212, 160, 55, 0.34);
   border-radius: 8px;
   background: #120e0a;
+  cursor: grab;
+  user-select: none;
+}
+
+.techtree-viewport:active {
+  cursor: grabbing;
+}
+
+.techtree-scroll-inner {
+  display: flex;
+  align-items: flex-start;
+  position: relative;
 }
 
 .techtree-era-rail {
   width: 132px;
   flex-shrink: 0;
+  position: sticky;
+  left: 0;
   background: linear-gradient(180deg, #1d150e, #15100b);
   border-right: 2px solid rgba(212, 160, 55, 0.38);
   display: flex;
   flex-direction: column;
-  z-index: 4;
+  z-index: 6;
 }
 
 .techtree-era-rail-header {
+  position: sticky;
+  top: 0;
+  z-index: 8;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1657,8 +1684,9 @@ select:focus {
   font-weight: 800;
   letter-spacing: 0.12em;
   color: var(--gold-bright);
-  border-bottom: 1px solid rgba(212, 160, 55, 0.3);
-  background: rgba(34, 24, 15, 0.95);
+  border-bottom: 2px solid rgba(212, 160, 55, 0.45);
+  background: #21170e;
+  flex-shrink: 0;
 }
 
 .techtree-era-band-label {
@@ -1670,6 +1698,7 @@ select:focus {
   text-align: center;
   gap: 4px;
   border-bottom: 1px solid rgba(212, 160, 55, 0.22);
+  flex-shrink: 0;
 }
 
 .techtree-era-band-label.locked {
@@ -1697,20 +1726,9 @@ select:focus {
   flex-shrink: 0;
 }
 
-.techtree-canvas-scroll {
-  flex: 1;
-  overflow-x: auto;
-  overflow-y: hidden;
-  cursor: grab;
-  user-select: none;
-}
-
-.techtree-canvas-scroll:active {
-  cursor: grabbing;
-}
-
 .techtree-canvas {
   position: relative;
+  flex-shrink: 0;
   background: radial-gradient(circle at 50% 0%, rgba(72, 50, 24, 0.22), rgba(14, 11, 8, 0.96));
 }
 
@@ -1734,7 +1752,17 @@ select:focus {
   pointer-events: none;
 }
 
+.techtree-branch-header-strip {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: #18120c;
+  pointer-events: none;
+}
+
 .techtree-branch-header {
+  position: absolute;
+  top: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1744,7 +1772,8 @@ select:focus {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: #f2e2c0;
-  background: rgba(24, 18, 12, 0.92);
+  background: #1a130d;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
   border-bottom: 2px solid var(--gold);
 }
 
@@ -1762,7 +1791,7 @@ select:focus {
   z-index: 1;
 }
 
-/* Tree Node Cards (AoE II Styled) */
+/* Tree Node Cards */
 .tt-node {
   position: absolute;
   z-index: 2;
@@ -1812,10 +1841,9 @@ select:focus {
 }
 
 .tt-node.tt-disabled {
-  background: linear-gradient(180deg, rgba(44, 28, 28, 0.88), rgba(26, 17, 17, 0.94));
-  border-color: rgba(230, 74, 74, 0.58);
-  filter: saturate(0.32);
-  opacity: 0.78;
+  background: linear-gradient(180deg, rgba(42, 26, 26, 0.92), rgba(24, 15, 15, 0.96));
+  border-color: rgba(214, 72, 72, 0.52);
+  opacity: 0.84;
 }
 
 .tt-node-header {

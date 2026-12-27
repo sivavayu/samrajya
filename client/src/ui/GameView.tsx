@@ -693,8 +693,8 @@ export const GameView: React.FC<GameViewProps> = ({
             className={`hud-btn ${wasdPan ? 'active-green' : ''}`}
             title={
               wasdPan
-                ? 'WASD pans camera (click to switch to full AoE II:DE Grid Hotkeys)'
-                : 'Full AoE II:DE Grid Hotkeys active (Arrow keys / Middle-drag pan; click to enable WASD pan)'
+                ? 'WASD pans camera (click to switch to full Classic RTS Grid Hotkeys)'
+                : 'Full Classic RTS Grid Hotkeys active (Arrow keys / Middle-drag pan; click to enable WASD pan)'
             }
             onClick={() => {
               const next = !wasdPan;
@@ -702,11 +702,11 @@ export const GameView: React.FC<GameViewProps> = ({
               if (controllerRef.current) controllerRef.current.wasdPanEnabled = next;
             }}
           >
-            {wasdPan ? 'WASD' : 'AoE Keys'}
+            {wasdPan ? 'WASD' : 'Grid Keys'}
           </button>
           <button
             className={`hud-btn ${edgePan ? 'active-green' : ''}`}
-            title="Toggle smooth mouse-to-edge-of-screen camera panning (AoE II style)"
+            title="Toggle smooth mouse-to-edge-of-screen camera panning"
             onClick={() => {
               const next = !edgePan;
               setEdgePan(next);
@@ -732,7 +732,7 @@ export const GameView: React.FC<GameViewProps> = ({
           </button>
           <button
             className={`hud-btn ${voicesOn && !muted ? 'active-green' : ''}`}
-            title="Toggle AoE II Unit Voice Responses (Kisans, Warriors, Monks, Cavalry)"
+            title="Toggle Unit Voice Responses (Kisans, Warriors, Monks, Cavalry)"
             onClick={() => {
               const next = !voicesOn;
               setVoicesOn(next);
@@ -1299,7 +1299,7 @@ export const GameView: React.FC<GameViewProps> = ({
 
           {selectedUnits.length === 0 && !selectedBuilding && (
             <div className="inspector-empty">
-              <strong>AoE II:DE Controls &amp; Hotkeys</strong>
+              <strong>Classic RTS Controls &amp; Hotkeys</strong>
               <p className="tiny muted">
                 <strong>Q W E R / A S D F</strong> Build, Train &amp; Research Grid · <strong>Z</strong> Patrol ·{' '}
                 <strong>A</strong> Attack-Move · <strong>Shift+Right-Click / T</strong> Garrison · <strong>B</strong> Town Bell ·{' '}

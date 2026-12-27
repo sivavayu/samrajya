@@ -352,7 +352,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 disabled={!isHost}
                 onClick={() => onSendWs({ type: 'update_room_settings', pace: 'classic' })}
               >
-                Classic AoE
+                Classic Pace
               </button>
             </div>
 

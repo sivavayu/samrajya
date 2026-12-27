@@ -10,9 +10,9 @@
 
 ## The Story Behind Sāmrājya: A Childhood Dream Reimagined
 
-Growing up, *Age of Empires* wasn’t just a game to me. It was a doorway into whole worlds. I still remember sitting in front of the family computer for hours, completely mesmerized by the tiny rhythms of a living empire: sending villagers out to herd sheep under the Town Center, watching lumberjacks fell trees one chop at a time, building stone watchtowers on a hilltop, ringing the Town Bell in a panic when enemy cavalry crested the ridge, and hearing the clash of steel as armies met across a river crossing.
+Growing up, classic historical real-time strategy games weren’t just entertainment to me. They were a doorway into whole worlds. I still remember sitting in front of the family computer for hours, completely mesmerized by the tiny rhythms of a living empire: sending villagers out to herd sheep under the Town Center, watching lumberjacks fell trees one chop at a time, building stone watchtowers on a hilltop, ringing the Town Bell in a panic when enemy cavalry crested the ridge, and hearing the clash of steel as armies met across a river crossing.
 
-Back then, while I played those classic campaigns over and over, my imagination always wandered closer to home. I kept picturing what an Age of Empires set entirely across **Medieval India** would feel like, not as a side faction, but as its own rich, living world spanning a thousand years of history: *Chola* stepwell tanks feeding lush monsoon rice farms, *Kakatiya* granite forts and *Kala Thoranam* gateways across the Telugu Deccan, *Rajput* stone hill-forts and charging *Marwari* lancers, *Vijayanagara* howdah elephants wading across Deccan river fords, *Delhi Sultanate* bazaars and horse-archers, *Mughal* Makrana marble palaces and thundering *Topkhana* bronze cannons, and *Maratha* mountain guerrillas sweeping down the Sahyadri passes.
+Back then, while I played those classic historical RTS campaigns over and over, my imagination always wandered closer to home. I kept picturing what a grand historical RTS set entirely across **Medieval India** would feel like, not as a side faction, but as its own rich, living world spanning a thousand years of history: *Chola* stepwell tanks feeding lush monsoon rice farms, *Kakatiya* granite forts and *Kala Thoranam* gateways across the Telugu Deccan, *Rajput* stone hill-forts and charging *Marwari* lancers, *Vijayanagara* howdah elephants wading across Deccan river fords, *Delhi Sultanate* bazaars and horse-archers, *Mughal* Makrana marble palaces and thundering *Topkhana* bronze cannons, and *Maratha* mountain guerrillas sweeping down the Sahyadri passes.
 
 For years, that vision lived purely in my head. Now, having the opportunity to finally build the game of my childhood imagination from the ground up has been pure joy. It features real-time 3D PBR architecture that evolves across four historical eras, calm normal-mapped rivers with curved-hull Indian galleys and shore fish, articulated villagers with distinct tools for every job, dynamic combat combos, sheep herding, Town Bell garrisoning, and browser multiplayer with friends.
 
@@ -45,7 +45,7 @@ A big thank you to **AI (Google Antigravity & Gemini)** for making this possible
   - **Authentic Sheep Claiming & Herding:** Scout cavalry and units claim wild neutral sheep flocks; claimed sheep can be controlled like any unit or herded beneath the *Rajadhani* by Kisans, while riders steer cleanly around flocks.
 - **Garrisoning, Town Bell, Safe Delete & Drag-to-Build Walls:** Shelter up to **20** troops inside a **Castle**, **15** inside a *Rajadhani* Citadel, or **5** inside a *Burj* Watchtower using **Shift+Right-Click** or **`T`** (leaving normal Right-Click dedicated to instant resource drop-off!). Click individual unit tiles in the building inspector to ungarrison one unit at a time, or press **`G`** to ungarrison all. Press **`B`** (Town Bell) to shelter Kisans and return them to work automatically, click-and-drag to lay continuous **Durga Stone Walls**, and rely on explicit confirmation guards against accidental *Rajadhani* or *Wonder* deletion.
 - **Natural Neural Indian Voices, Male & Female Kisans, Edge-Panning & Strategic Camera:** Powered by 73 pre-rendered natural neural Indian English, Telugu, Marathi, Tamil & Hindi voice clips (zero robotic browser TTS!) for both **Male & Female Kisans** (with draped Indian *Saree* & braided *juda* 3D models) and every military branch. Villagers commanded to attack hold their ground and fight, enemy gathering numbers stay strictly hidden, and matches open in a **max zoomed-out strategic view** with smooth browser **edge-of-screen panning** and **Fullscreen (`⛶`)**.
-- **Monastery Conversion, Formations, Patrol & Unified AoE-Style Tech Tree (`F5`):** Build a *Mandir (Monastery)* to train *Vaidya Monks* who heal allies, carry Sacred Relics, and convert enemy soldiers/elephants. Command armies with **4 AoE formations** (*Line, Box, Staggered, Wedge*), **Patrol (`Z`)**, full **vicinity counter-aggro**, villager self-preservation fleeing, full **AoE II:DE Grid Hotkeys (`Q W E R / A S D F / Z X C V`)**, and a single **Unified Imperial Technology Tree (`F5`)** inspired by *Age of Empires II* across all 7 civilizations (switch via dropdown or quick buttons to see all 10 branches, Era I to Era IV prerequisites, gold Unique Units, and bold crimson `X` overlays on civ-disabled units, buildings, and technologies, enforced identically across UI, simulation, and AI).
+- **Monastery Conversion, Formations, Patrol & Unified Visual Tech Tree (`F5`):** Build a *Mandir (Monastery)* to train *Vaidya Monks* who heal allies, carry Sacred Relics, and convert enemy soldiers/elephants. Command armies with **4 Tactical Formations** (*Line, Box, Staggered, Wedge*), **Patrol (`Z`)**, full **vicinity counter-aggro**, villager self-preservation fleeing, full **Classic RTS Grid Hotkeys (`Q W E R / A S D F / Z X C V`)**, and a single **Unified Imperial Technology Tree (`F5`)** across all 7 civilizations (switch via dropdown or quick buttons to see all 10 branches, Era I to Era IV prerequisites, gold Unique Units, and bold crimson `X` overlays on civ-disabled units, buildings, and technologies, enforced identically across UI, simulation, and AI).
 - **Articulated Combat, Deaths & Context-Sensitive RTS Cursors:** Sculpted anatomical warriors, horses, and elephants with multi-move combo choreography, 3D steel slash arcs, articulated 3D falling death animations with subtle crimson battle blood, organic multi-shot *Chital* deer hunting, and 9 live context cursors (Attack Dagger, Woodcutter Axe, Mining Pickaxe, Fishing Spear, Harvest Basket, Builder Mallet, Garrison Shield, Healing Lotus).
 - **AAA Engine Performance & Industry-Standard RTS Algorithms (6x to 54x Verified Speedup):**
   - **Pathfinding & Navigation:** Connected-component region map for O(1) unreachable rejection and frontier clamping, Weighted Clearance-Aware A* with adaptive supercover corridor string-pulling (**15x faster**), Dial's O(V) 16-bucket linear-time Dijkstra Flow Fields (**6.5x faster**), and O(1) incremental tree-unblocking and building insertion.
@@ -63,7 +63,7 @@ A big thank you to **AI (Google Antigravity & Gemini)** for making this possible
 7. **Kakatiya Empire (Telugu Dynasty, Orugallu / Warangal):** Chain-of-Tanks (*Cheruvu*) irrigation reservoirs (20% cheaper, +30% farm yield), Warangal granite masonry (+25% Castle/Wall/Tower HP & build speed), *Motupalli* Port Charter (25% cheaper Docks, +25% trade gold, +15% military speed near forts), oath-bound **Kakatiya Lenka** shock warriors, iconic **Kakatiya Kala Thoranam** architecture, and the **Ramappa Temple & Kala Thoranam** Wonder.
 
 ### 10 Quest Campaigns (5 Guided Learning + 5 Veteran Master)
-Inspired by *Age of Empires II* campaigns, every mission features live in-game quest tracking, narrator chronicle dispatches, mid-mission story twists, bonus Relic rewards, persistent Victory Seals, and 1-click Next Mission progression:
+Inspired by classic historical RTS campaigns, every mission features live in-game quest tracking, narrator chronicle dispatches, mid-mission story twists, bonus Relic rewards, persistent Victory Seals, and 1-click Next Mission progression:
 
 - **The Royal Path (5 Guided Campaigns for First-Time Players):**
   1. **I. Awakening of Orugallu (Kakatiya, 1163 CE):** Camera, sheep claiming, gathering, Grama Houses, Barracks & first battle.
@@ -92,7 +92,7 @@ Inspired by *Age of Empires II* campaigns, every mission features live in-game q
 | Select / Drag-Box Select | Left-Click / Left-Drag |
 | Select All Visible of Same Unit Type | Double-Click Unit |
 | Smart Right-Click (Move / Gather / Hunt / Garrison / Build / Attack / Convert / Rally) | Right-Click |
-| Build, Train & Research Grid (AoE II:DE Default) | `Q W E R / A S D F` (Tabs: `Z X C V`) |
+| Build, Train & Research Grid (Classic Grid Layout) | `Q W E R / A S D F` (Tabs: `Z X C V`) |
 | Continuous Durga Stone Wall | Select Wall (`C` → `W`), then Left-Click & Drag |
 | Attack-Move / Patrol / Hold Ground / Stop | `A` / `Z` / `F` / `S` |
 | Army Formations (Line / Box / Staggered / Wedge) | `W` / `E` / `R` / `D` |
@@ -112,9 +112,9 @@ Inspired by *Age of Empires II* campaigns, every mission features live in-game q
 
 Want to host your own copy for free? Players on your site never need to install or host anything:
 
-1. **Instant Single-Player on GitHub Pages ($0/month, never sleeps):**
-   - Enable **Settings → Pages → Source: GitHub Actions** on your fork.
-   - `.github/workflows/deploy-pages.yml` automatically builds and publishes the browser client.
+1. **Instant Browser Hosting on Vercel or GitHub Pages ($0/month, never sleeps):**
+   - **Vercel (clean `.vercel.app` URL):** Import your GitHub repo on [vercel.com](https://vercel.com). The included `vercel.json` automatically builds `client/dist`, connects to the live multiplayer server, and serves your game at `https://your-project.vercel.app` (with free custom domain + HTTPS support).
+   - **GitHub Pages:** Enable **Settings → Pages → Source: GitHub Actions** on your fork. `.github/workflows/deploy-pages.yml` automatically builds and publishes the browser client.
 2. **Free Online Multiplayer Server on Render ($0/month, 1-click Blueprint):**
    - Click below (or connect your repo on [render.com](https://render.com) as a Blueprint using `render.yaml` & `Dockerfile`):
    - [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/sivavayu/samrajya)
@@ -164,10 +164,17 @@ npm test
 ```text
 samrajya/
 ├── shared/               # Deterministic 20Hz simulation, 7 civs (incl. Kakatiya), 4 eras, 32 units, 20 buildings (Castles & Wonders), maps, pathfinding, Fog of War, AI
-├── client/               # Vite + React HUD + Three.js WebGL2 PBR 3D engine + 7 regional Temples/Castles/Wonders + AoE unit voices + procedural Web Audio SFX
+├── client/               # Vite + React HUD + Three.js WebGL2 PBR 3D engine + 7 regional Temples/Castles/Wonders + natural neural unit voices + procedural Web Audio SFX
 ├── server/               # Authoritative Node.js + ws WebSocket server, 4-letter rooms, session reconnects, AI takeover
 ├── tests/                # 55 Vitest automated tests (10 quest campaigns, unified civ Tech Tree rules, Kakatiya bonuses, Castles, Wonder Victory, economy, garrison/bell, drag-walls, formations, monk conversion, ORCA-Lite crossing armies, Dial Flow Fields, incremental Fog of War, 160-unit perf guard)
 ├── .github/workflows/    # Automatic GitHub Pages deployment with Render multiplayer server bridge
+├── vercel.json           # Zero-config Vercel frontend deployment with SPA rewrites and Render multiplayer bridge
 ├── render.yaml           # One-click free Render cloud multiplayer Blueprint
 └── Dockerfile            # Single-port production container
 ```
+
+---
+
+## Independent Project Notice
+
+Sāmrājya is an independent, original open-source strategy game built from scratch with original code, procedural 3D art, and audio. It is not affiliated with, endorsed by, or sponsored by any commercial game studio or publisher.

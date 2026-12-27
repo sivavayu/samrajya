@@ -1,0 +1,24 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm ci || npm install",
+  "buildCommand": "VITE_MP_SERVER_URL=https://samrajya-multiplayer.onrender.com npm --workspace=@samrajya/shared run build && VITE_MP_SERVER_URL=https://samrajya-multiplayer.onrender.com npm --workspace=@samrajya/client run build",
+  "outputDirectory": "client/dist",
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    }
+  ]
+}

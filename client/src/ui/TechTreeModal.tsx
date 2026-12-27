@@ -181,10 +181,18 @@ export const TechTreeModal: React.FC<TechTreeModalProps> = ({
   const [inspectedKey, setInspectedKey] = useState<string>('b:sainik_shala');
   const [showBonuses, setShowBonuses] = useState<boolean>(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<{ active: boolean; startX: number; startLeft: number }>({
+  const dragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    startLeft: number;
+    startTop: number;
+  }>({
     active: false,
     startX: 0,
+    startY: 0,
     startLeft: 0,
+    startTop: 0,
   });
 
   const civ = CIVILIZATIONS[selectedCiv];
@@ -264,14 +272,18 @@ export const TechTreeModal: React.FC<TechTreeModalProps> = ({
     dragRef.current = {
       active: true,
       startX: e.clientX,
+      startY: e.clientY,
       startLeft: scrollRef.current.scrollLeft,
+      startTop: scrollRef.current.scrollTop,
     };
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!dragRef.current.active || !scrollRef.current) return;
     const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
     scrollRef.current.scrollLeft = dragRef.current.startLeft - dx;
+    scrollRef.current.scrollTop = dragRef.current.startTop - dy;
   };
 
   const stopDrag = () => {
@@ -443,42 +455,42 @@ export const TechTreeModal: React.FC<TechTreeModalProps> = ({
           ))}
         </div>
 
-        {/* Main AoE II-Style Connected Tree Viewport: Pinned Left Era Axis + Scrollable SVG+Node Canvas */}
-        <div className="techtree-viewport">
-          {/* Pinned Left Vertical Era Swimlanes */}
-          <div className="techtree-era-rail" style={{ height: canvasH }}>
-            <div className="techtree-era-rail-header" style={{ height: HEADER_H }}>
-              ERAS
+        {/* Main Unified 2D Scrollable Tree Viewport: Sticky Left Era Rail + Sticky Top Branch Headers + Full Era I-IV Canvas */}
+        <div
+          ref={scrollRef}
+          className="techtree-viewport"
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={stopDrag}
+          onMouseLeave={stopDrag}
+        >
+          <div className="techtree-scroll-inner" style={{ width: 132 + canvasW, height: canvasH }}>
+            {/* Sticky Left Vertical Era Swimlanes */}
+            <div className="techtree-era-rail" style={{ height: canvasH }}>
+              <div className="techtree-era-rail-header" style={{ height: HEADER_H }}>
+                ERAS
+              </div>
+              {eras.map((eraNum) => {
+                const eraDef = ERAS[eraNum];
+                const eraUnlocked = !isViewingOwnCiv || currentEra >= eraNum;
+                return (
+                  <div
+                    key={eraNum}
+                    className={`techtree-era-band-label ${eraUnlocked ? 'unlocked' : 'locked'}`}
+                    style={{ height: ERA_BAND_H }}
+                  >
+                    <span className="era-numeral">{['I', 'II', 'III', 'IV'][eraNum - 1]}</span>
+                    <strong>{eraDef.name}</strong>
+                    <span className="tiny muted">{eraDef.period}</span>
+                    <span className="tiny gold-text">
+                      {eraNum === 1 ? 'Starting Era' : fmtCost(eraDef.cost)}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
-            {eras.map((eraNum) => {
-              const eraDef = ERAS[eraNum];
-              const eraUnlocked = !isViewingOwnCiv || currentEra >= eraNum;
-              return (
-                <div
-                  key={eraNum}
-                  className={`techtree-era-band-label ${eraUnlocked ? 'unlocked' : 'locked'}`}
-                  style={{ height: ERA_BAND_H }}
-                >
-                  <span className="era-numeral">{['I', 'II', 'III', 'IV'][eraNum - 1]}</span>
-                  <strong>{eraDef.name}</strong>
-                  <span className="tiny muted">{eraDef.period}</span>
-                  <span className="tiny gold-text">
-                    {eraNum === 1 ? 'Starting Era' : fmtCost(eraDef.cost)}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
 
-          {/* Horizontally Scrollable Unified Tree Canvas */}
-          <div
-            ref={scrollRef}
-            className="techtree-canvas-scroll"
-            onMouseDown={handleMouseDown}
-            onMouseMove={handleMouseMove}
-            onMouseUp={stopDrag}
-            onMouseLeave={stopDrag}
-          >
+            {/* Full-Height Unified Tree Canvas (Era I through Era IV with ZERO clipping!) */}
             <div
               className="techtree-canvas"
               style={{ width: canvasW, height: canvasH }}
@@ -496,26 +508,36 @@ export const TechTreeModal: React.FC<TechTreeModalProps> = ({
                 );
               })}
 
-              {/* Branch Vertical Column Panels & Headers */}
+              {/* Branch Vertical Column Dividers */}
               {BRANCH_GROUPS.map((bg) => {
                 const left = colToX(bg.startCol) - 7;
                 const width = (bg.endCol - bg.startCol + 1) * COL_PITCH - 2;
                 return (
                   <div
-                    key={bg.id}
+                    key={`col-${bg.id}`}
                     className="techtree-branch-panel"
                     style={{ left, width, height: canvasH }}
-                  >
+                  />
+                );
+              })}
+
+              {/* Sticky Top Branch Header Strip (always visible even when scrolled down to Era IV!) */}
+              <div className="techtree-branch-header-strip" style={{ width: canvasW, height: HEADER_H }}>
+                {BRANCH_GROUPS.map((bg) => {
+                  const left = colToX(bg.startCol) - 7;
+                  const width = (bg.endCol - bg.startCol + 1) * COL_PITCH - 2;
+                  return (
                     <div
+                      key={`hdr-${bg.id}`}
                       className="techtree-branch-header"
-                      style={{ height: HEADER_H, borderBottomColor: bg.accent }}
+                      style={{ left, width, height: HEADER_H, borderBottomColor: bg.accent }}
                     >
                       <span className="branch-dot" style={{ background: bg.accent }} />
                       <span>{bg.label}</span>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
 
               {/* Orthogonal SVG Tree Connectors (Parent -> Child) */}
               <svg
@@ -638,7 +660,7 @@ export const TechTreeModal: React.FC<TechTreeModalProps> = ({
                       {!enabled && <span className="tt-disabled-tag">✕</span>}
                     </div>
 
-                    {/* Classic Age of Empires II Crimson X Overlay on Disabled Nodes */}
+                    {/* Crimson X Overlay on Disabled Nodes */}
                     {!enabled && (
                       <svg
                         className="tt-red-cross"
