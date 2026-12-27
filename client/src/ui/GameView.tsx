@@ -43,6 +43,9 @@ interface GameViewProps {
   isMultiplayer: boolean;
   pingMs?: number;
   chat: ChatMessage[];
+  nextCampaignTitle?: string;
+  onNextCampaign?: () => void;
+  onReplayMission?: () => void;
   onCommand: (cmd: GameCommand) => void;
   onSendChat?: (text: string) => void;
   onOpenCodex: () => void;
@@ -59,6 +62,9 @@ export const GameView: React.FC<GameViewProps> = ({
   isMultiplayer,
   pingMs,
   chat,
+  nextCampaignTitle,
+  onNextCampaign,
+  onReplayMission,
   onCommand,
   onSendChat,
   onOpenCodex,
@@ -101,6 +107,8 @@ export const GameView: React.FC<GameViewProps> = ({
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false,
   );
   const [pendingDeleteBuilding, setPendingDeleteBuilding] = useState<BuildingState | null>(null);
+  const [questsCollapsed, setQuestsCollapsed] = useState(false);
+  const [dismissedDispatchId, setDismissedDispatchId] = useState<number>(0);
   const [toasts, setToasts] = useState<Array<{ id: number; text: string }>>([]);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
@@ -784,12 +792,90 @@ export const GameView: React.FC<GameViewProps> = ({
         </div>
       </div>
 
-      {/* SCENARIO OBJECTIVE RIBBON */}
-      {snapshot.scenarioObjective && (
+      {/* SCENARIO OBJECTIVE RIBBON (for classic non-quest scenarios) */}
+      {snapshot.scenarioObjective && (!snapshot.campaignQuests || snapshot.campaignQuests.length === 0) && (
         <div className="objective-banner">
           <strong>Objective:</strong> {snapshot.scenarioObjective}
         </div>
       )}
+
+      {/* AOE-STYLE CAMPAIGN NARRATOR DISPATCH BANNER */}
+      {snapshot.campaignDispatch &&
+        snapshot.campaignDispatch.id !== dismissedDispatchId &&
+        snapshot.timeSec - snapshot.campaignDispatch.createdAt < 13 && (
+          <div className={`campaign-dispatch tone-${snapshot.campaignDispatch.tone}`}>
+            <div className="dispatch-head">
+              <div>
+                <strong>♛ {snapshot.campaignDispatch.speaker}</strong>{' '}
+                <span className="tiny muted">· {snapshot.campaignDispatch.role}</span>
+              </div>
+              <button
+                className="dispatch-close"
+                title="Dismiss chronicle dispatch"
+                onClick={() => setDismissedDispatchId(snapshot.campaignDispatch!.id)}
+              >
+                ✕
+              </button>
+            </div>
+            <p className="dispatch-text">{snapshot.campaignDispatch.text}</p>
+          </div>
+        )}
+
+      {/* LIVE CAMPAIGN QUEST TRACKER PANEL (TOP-RIGHT) */}
+      {snapshot.campaignQuests && snapshot.campaignQuests.length > 0 && (() => {
+        const reqQuests = snapshot.campaignQuests.filter((q) => !q.optional);
+        const reqDone = reqQuests.filter((q) => q.completed).length;
+        const activeFocusId = snapshot.campaignQuests.find((q) => !q.completed && !q.optional)?.id;
+        return (
+          <aside className={`quest-tracker ${questsCollapsed ? 'collapsed' : ''}`}>
+            <button
+              className="quest-tracker-header"
+              onClick={() => setQuestsCollapsed((v) => !v)}
+            >
+              <span>
+                📜 <strong>{snapshot.campaignTitle ?? 'Campaign Quests'}</strong>
+              </span>
+              <span className="quest-summary-pill">
+                {reqDone}/{reqQuests.length} {questsCollapsed ? '▸' : '▾'}
+              </span>
+            </button>
+            {!questsCollapsed && (
+              <div className="quest-tracker-list">
+                {snapshot.campaignQuests.map((q) => {
+                  const pct = Math.max(0, Math.min(100, (q.current / Math.max(1, q.target)) * 100));
+                  const isFocus = q.id === activeFocusId;
+                  return (
+                    <div
+                      key={q.id}
+                      className={`quest-row ${q.completed ? 'done' : isFocus ? 'focus' : ''} ${q.optional ? 'optional' : ''}`}
+                    >
+                      <div className="quest-row-head">
+                        <span className="quest-check">{q.completed ? '✓' : q.optional ? '★' : '◆'}</span>
+                        <span className="quest-title">{q.title}</span>
+                        <span className="quest-progress-txt">
+                          {q.completed
+                            ? 'Done'
+                            : `${q.current}/${q.target}${q.unitLabel ? ` ${q.unitLabel}` : ''}`}
+                        </span>
+                      </div>
+                      {!q.completed && (
+                        <>
+                          <div className="quest-bar">
+                            <div className="quest-bar-fill" style={{ width: `${pct}%` }} />
+                          </div>
+                          {isFocus && q.hint && (
+                            <div className="quest-hint">💡 {q.hint}</div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </aside>
+        );
+      })()}
 
       {/* WONDER VICTORY COUNTDOWN BANNER */}
       {snapshot.wonderCountdown && (() => {
@@ -1534,6 +1620,9 @@ export const GameView: React.FC<GameViewProps> = ({
         <PostGameStats
           snapshot={snapshot}
           viewerPlayerId={playerId}
+          nextCampaignTitle={nextCampaignTitle}
+          onNextCampaign={onNextCampaign}
+          onReplayMission={onReplayMission}
           onReturnToMenu={onExitToMenu}
         />
       )}

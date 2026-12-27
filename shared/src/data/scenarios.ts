@@ -1,5 +1,7 @@
 import type {
+  AIDifficulty,
   BuildingTypeId,
+  CampaignTrack,
   CivId,
   EraNumber,
   MapPresetId,
@@ -7,6 +9,13 @@ import type {
   ScenarioId,
   UnitTypeId,
 } from '../types.js';
+import {
+  BEGINNER_CAMPAIGNS,
+  CAMPAIGN_SCENARIOS,
+  VETERAN_CAMPAIGNS,
+  type CampaignQuestDef,
+  type CampaignTimedEvent,
+} from './campaigns.js';
 
 export interface ScenarioPlacementBuilding {
   type: BuildingTypeId;
@@ -40,6 +49,18 @@ export interface ScenarioSide {
 
 export interface ScenarioDefinition {
   id: ScenarioId;
+  track?: CampaignTrack;
+  missionNumber?: number;
+  difficultyBadge?: 'First-Time Guide' | 'Apprentice' | 'Commander' | 'Master' | 'Grand Samrat';
+  estimatedMinutes?: string;
+  teaches?: string[];
+  enemyAiDifficulty?: AIDifficulty;
+  aiAggressionDelaySec?: number;
+  winMode?: 'all_required_quests' | 'destroy_key_or_quests' | 'wonder_or_conquest';
+  failIfKeyLost?: boolean;
+  extraRelics?: number;
+  quests?: CampaignQuestDef[];
+  timedEvents?: CampaignTimedEvent[];
   title: string;
   year: string;
   location: string;
@@ -53,7 +74,10 @@ export interface ScenarioDefinition {
   sides: ScenarioSide[];
 }
 
-export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
+export const HISTORICAL_SCENARIOS: Record<
+  'tarain_1192' | 'raichur_1520' | 'panipat_1526' | 'pratapgad_1659',
+  ScenarioDefinition
+> = {
   tarain_1192: {
     id: 'tarain_1192',
     title: 'Second Battle of Tarain',
@@ -388,4 +412,12 @@ export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
   },
 };
 
+export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
+  ...HISTORICAL_SCENARIOS,
+  ...CAMPAIGN_SCENARIOS,
+};
+
+export const HISTORICAL_SCENARIO_LIST: ScenarioDefinition[] = Object.values(HISTORICAL_SCENARIOS);
 export const SCENARIO_LIST: ScenarioDefinition[] = Object.values(SCENARIOS);
+export { BEGINNER_CAMPAIGNS, VETERAN_CAMPAIGNS, CAMPAIGN_SCENARIOS };
+export type { CampaignQuestDef, CampaignTimedEvent };

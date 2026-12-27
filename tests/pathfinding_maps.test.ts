@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   GameSimulation,
+  HISTORICAL_SCENARIO_LIST,
   MAP_PRESET_LIST,
-  SCENARIO_LIST,
   generateMap,
   type MatchConfig,
 } from '@samrajya/shared';
@@ -88,7 +88,7 @@ describe('Pathfinding, Fog of War, Indian Maps & Historical Scenarios', () => {
   });
 
   it('loads all 4 Historical Conquest Scenarios with authentic civs, heroes & objectives', () => {
-    for (const sc of SCENARIO_LIST) {
+    for (const sc of HISTORICAL_SCENARIO_LIST) {
       const cfg: MatchConfig = {
         mode: 'scenario',
         mapPreset: sc.mapPreset,

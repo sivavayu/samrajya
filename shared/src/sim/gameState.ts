@@ -11,6 +11,8 @@ import type {
   ArmorClass,
   BuildingState,
   BuildingTypeId,
+  CampaignDispatch,
+  CampaignQuestState,
   EraNumber,
   FormationType,
   GameCommand,
@@ -81,6 +83,8 @@ export class GameSimulation {
   winnerTeam: number | null = null;
   victoryReason?: string;
   wonderCountdown: WonderCountdownInfo | null = null;
+  campaignQuests: CampaignQuestState[] = [];
+  campaignDispatch: CampaignDispatch | null = null;
 
   players = new Map<number, PlayerState>();
   units = new Map<number, UnitState>();
@@ -92,7 +96,10 @@ export class GameSimulation {
 
   private nextEntityId = 1;
   private nextEventId = 1;
+  private nextDispatchId = 1;
   private nextGroupId = 1;
+  private campaignProtagonistId = 1;
+  private firedTimedEvents = new Set<string>();
   private pendingEvents: GameEvent[] = [];
   private unitHash = new SpatialHash<UnitState>(4);
   private solidResourceHash = new SpatialHash<ResourceNode>(4);
@@ -209,6 +216,36 @@ export class GameSimulation {
           ? (config.players[f.nearSpawnIdx]?.id ?? 0)
           : 0;
       this.createUnit(ownerId, f.kind, f.x, f.y);
+    }
+
+    // Initialize Campaign Quest Tracker & Extra Campaign Relics
+    this.campaignProtagonistId =
+      config.players.find((p) => !p.isAI)?.id ?? config.players[0]?.id ?? 1;
+    if (scenario?.quests && scenario.quests.length > 0) {
+      this.campaignQuests = scenario.quests.map((q) => ({
+        id: q.id,
+        title: q.title,
+        description: q.description,
+        hint: q.hint,
+        optional: q.optional,
+        completed: false,
+        current: 0,
+        target: q.target,
+        unitLabel: q.unitLabel,
+      }));
+    }
+    if (scenario?.extraRelics && scenario.extraRelics > 0) {
+      this.spawnExtraCampaignRelics(scenario.extraRelics);
+    }
+    // Display opening campaign chronicle dispatch right away on mission launch!
+    const openingEv = scenario?.timedEvents?.find((ev) => ev.atSec <= 1);
+    if (openingEv) {
+      this.firedTimedEvents.add(openingEv.id);
+      this.campaignDispatch = {
+        id: this.nextDispatchId++,
+        ...openingEv.dispatch,
+        createdAt: 0,
+      };
     }
 
     this.rebuildNav();
@@ -1417,6 +1454,9 @@ export class GameSimulation {
     this.updateUnits();
     this.updateProjectiles();
     this.updateWonderCountdown();
+    if (this.tick % 10 === 0) {
+      this.updateCampaignQuests();
+    }
 
     // Prune expired visual effects
     this.effects = this.effects.filter((fx) => this.timeSec - fx.createdAt < fx.duration);
@@ -4778,7 +4818,336 @@ export class GameSimulation {
     }
   }
 
+  private spawnExtraCampaignRelics(count: number): void {
+    const hero = this.players.get(this.campaignProtagonistId);
+    const tc = hero
+      ? Array.from(this.buildings.values()).find((b) => b.ownerId === hero.id && b.type === 'rajadhani')
+      : undefined;
+    const baseX = tc ? tc.tileX + 1.5 : this.map.width * 0.35;
+    const baseY = tc ? tc.tileY + 1.5 : this.map.height * 0.5;
+    const midX = this.map.width * 0.5;
+    const midY = this.map.height * 0.5;
+
+    let placed = 0;
+    const anchors = [
+      { x: (baseX + midX) * 0.5, y: (baseY + midY) * 0.5 },
+      { x: midX, y: midY - 6 },
+      { x: midX + 5, y: midY + 6 },
+      { x: baseX + 11, y: baseY - 5 },
+    ];
+    for (let i = 0; i < anchors.length && placed < count; i++) {
+      const target = anchors[i];
+      let spot: { x: number; y: number } | null = null;
+      for (let r = 0; r <= 10 && !spot; r++) {
+        for (let dy = -r; dy <= r && !spot; dy++) {
+          for (let dx = -r; dx <= r && !spot; dx++) {
+            const tx = Math.round(target.x + dx);
+            const ty = Math.round(target.y + dy);
+            if (tx < 3 || ty < 3 || tx >= this.map.width - 3 || ty >= this.map.height - 3) continue;
+            const tile = this.map.tiles[ty * this.map.width + tx];
+            if (tile && tile.passable && tile.buildable) {
+              spot = { x: tx + 0.5, y: ty + 0.5 };
+            }
+          }
+        }
+      }
+      if (spot) {
+        const rid = this.nextEntityId++;
+        this.resources.set(rid, {
+          id: rid,
+          kind: 'relic',
+          resourceType: 'gold',
+          x: spot.x,
+          y: spot.y,
+          amount: 1,
+          maxAmount: 1,
+        });
+        placed++;
+      }
+    }
+  }
+
+  private spawnCampaignWave(
+    ownerId: number,
+    specs: Array<{ type: UnitTypeId; count: number; heroName?: string }>,
+    attackHeroBase: boolean,
+  ): void {
+    const owner = this.players.get(ownerId);
+    if (!owner) return;
+    const ownerBase = Array.from(this.buildings.values()).find(
+      (b) => b.ownerId === ownerId && b.hp > 0 && (b.type === 'rajadhani' || b.type === 'castle' || b.isKeyObjective),
+    );
+    const sx = ownerBase ? ownerBase.tileX + ownerBase.size + 1.2 : this.map.width * (attackHeroBase ? 0.8 : 0.25);
+    const sy = ownerBase ? ownerBase.tileY + ownerBase.size * 0.5 : this.map.height * 0.5;
+
+    const spawnedIds: number[] = [];
+    for (const sp of specs) {
+      const isWater = UNITS[sp.type].domain === 'water';
+      const dock = isWater
+        ? Array.from(this.buildings.values()).find((b) => b.ownerId === ownerId && b.hp > 0 && BUILDINGS[b.type].isDock)
+        : undefined;
+      for (let i = 0; i < sp.count; i++) {
+        let ux = Math.max(2, Math.min(this.map.width - 3, sx + ((i % 4) - 1.5) * 0.85));
+        let uy = Math.max(2, Math.min(this.map.height - 3, sy + Math.floor(i / 4) * 0.85));
+        if (isWater && dock) {
+          const wp = this.nav.findDockWaterSpawn(dock.tileX, dock.tileY, dock.size);
+          ux = wp.x + ((i % 3) - 1) * 0.9;
+          uy = wp.y + Math.floor(i / 3) * 0.9;
+        } else if (isWater) {
+          continue;
+        }
+        const u = this.createUnit(ownerId, sp.type, ux, uy);
+        if (sp.heroName && i === 0) {
+          u.isHero = true;
+          u.heroName = sp.heroName;
+          u.maxHp = Math.round(u.maxHp * 1.5);
+          u.hp = u.maxHp;
+        }
+        spawnedIds.push(u.id);
+      }
+    }
+
+    if (spawnedIds.length === 0) return;
+    if (attackHeroBase) {
+      const heroBase = Array.from(this.buildings.values()).find(
+        (b) => b.ownerId === this.campaignProtagonistId && b.hp > 0 && (b.type === 'castle' || b.type === 'rajadhani'),
+      );
+      if (heroBase) {
+        this.applyCommand(ownerId, {
+          type: 'move',
+          unitIds: spawnedIds,
+          x: heroBase.tileX + heroBase.size * 0.5,
+          y: heroBase.tileY + heroBase.size * 0.5,
+          attackMove: true,
+        });
+      }
+      this.pushEvent({
+        kind: 'under_attack',
+        sfx: 'nagara',
+        x: sx,
+        y: sy,
+      });
+    } else {
+      this.addEffect({
+        kind: 'era_up',
+        x: sx,
+        y: sy,
+        radius: 2.8,
+        duration: 1.6,
+        color: '#ffd866',
+        label: '★ Reinforcements Arrived!',
+      });
+    }
+  }
+
+  private updateCampaignQuests(): void {
+    if (!this.scenarioId || this.winnerTeam !== null) return;
+    const scenario = SCENARIOS[this.scenarioId];
+    if (!scenario) return;
+    const hero = this.players.get(this.campaignProtagonistId);
+    if (!hero || hero.defeated) return;
+    const enemyPlayer = Array.from(this.players.values()).find(
+      (p) => !p.defeated && p.team !== hero.team,
+    );
+
+    // 1. Trigger scripted timed story dispatches, reinforcements & enemy siege waves!
+    for (const ev of scenario.timedEvents ?? []) {
+      if (this.timeSec >= ev.atSec && !this.firedTimedEvents.has(ev.id)) {
+        this.firedTimedEvents.add(ev.id);
+        this.campaignDispatch = {
+          id: this.nextDispatchId++,
+          ...ev.dispatch,
+          createdAt: this.timeSec,
+        };
+        if (ev.grantResources) {
+          hero.resources.food += ev.grantResources.food ?? 0;
+          hero.resources.wood += ev.grantResources.wood ?? 0;
+          hero.resources.gold += ev.grantResources.gold ?? 0;
+          hero.resources.stone += ev.grantResources.stone ?? 0;
+        }
+        if (ev.spawnFriendlyUnits && ev.spawnFriendlyUnits.length > 0) {
+          this.spawnCampaignWave(hero.id, ev.spawnFriendlyUnits, false);
+        }
+        if (ev.spawnEnemyWave && ev.spawnEnemyWave.length > 0 && enemyPlayer) {
+          this.spawnCampaignWave(enemyPlayer.id, ev.spawnEnemyWave, true);
+        }
+        this.pushEvent({
+          playerId: hero.id,
+          kind: 'scenario_note',
+          sfx: ev.dispatch.tone === 'warning' ? 'nagara' : ev.dispatch.tone === 'victory' ? 'bell' : 'conch',
+          message: `${ev.dispatch.speaker}: ${ev.dispatch.text}`,
+        });
+      }
+    }
+
+    // 2. Check failIfKeyLost (e.g., Queen Rudrama Devi's Orugallu Warangal Fort or Chittorgarh falls!)
+    if (scenario.failIfKeyLost) {
+      const keyBuildings = Array.from(this.buildings.values()).filter(
+        (b) => b.ownerId === hero.id && b.hp > 0 && b.isKeyObjective,
+      );
+      if (keyBuildings.length === 0) {
+        hero.defeated = true;
+        const enemyTeam = enemyPlayer?.team ?? 2;
+        this.winnerTeam = enemyTeam;
+        this.victoryReason = `Defeat — Your key stronghold in ${scenario.title} has fallen! Regroup and try again.`;
+        this.recordTimelineSample();
+        this.pushEvent({
+          kind: 'victory',
+          sfx: 'nagara',
+          message: this.victoryReason,
+        });
+        return;
+      }
+    }
+
+    // 3. Evaluate every live campaign quest & trigger quest rewards/dispatches!
+    const questDefs = scenario.quests ?? [];
+    if (questDefs.length === 0) return;
+
+    const heroBuildings = Array.from(this.buildings.values()).filter(
+      (b) => b.ownerId === hero.id && b.hp > 0,
+    );
+    const heroUnits = Array.from(this.units.values()).filter(
+      (u) => u.ownerId === hero.id && u.hp > 0,
+    );
+    const enemyHasKey = Array.from(this.buildings.values()).some(
+      (b) =>
+        b.hp > 0 &&
+        !this.isAlly(hero.id, b.ownerId) &&
+        (b.type === 'rajadhani' || b.isKeyObjective),
+    );
+
+    for (let i = 0; i < questDefs.length; i++) {
+      const qDef = questDefs[i];
+      const qState = this.campaignQuests[i];
+      if (!qState) continue;
+
+      let cur = 0;
+      switch (qDef.metric) {
+        case 'gather_food':
+          cur = Math.floor(hero.stats.resourcesGathered.food);
+          break;
+        case 'gather_wood':
+          cur = Math.floor(hero.stats.resourcesGathered.wood);
+          break;
+        case 'gather_gold':
+          cur = Math.floor(hero.stats.resourcesGathered.gold);
+          break;
+        case 'gather_stone':
+          cur = Math.floor(hero.stats.resourcesGathered.stone);
+          break;
+        case 'build_type':
+          cur = heroBuildings.filter((b) => b.built && b.type === qDef.buildingType).length;
+          break;
+        case 'unit_count':
+          cur = heroUnits.filter((u) => u.type === qDef.unitType).length;
+          break;
+        case 'branch_unit_count':
+          cur = heroUnits.filter((u) => UNITS[u.type].branch === qDef.branch).length;
+          break;
+        case 'reach_era':
+          cur = hero.era;
+          break;
+        case 'has_tech':
+          cur = qDef.techId && hero.techs.includes(qDef.techId) ? 1 : 0;
+          break;
+        case 'relics_garrisoned':
+          cur = heroBuildings.reduce((acc, b) => acc + b.garrisonedRelics, 0);
+          break;
+        case 'garrisoned_total':
+          cur = heroBuildings.reduce((acc, b) => acc + b.garrisonedCount, 0);
+          break;
+        case 'units_killed':
+          cur = hero.stats.unitsKilled;
+          break;
+        case 'buildings_razed':
+          cur = hero.stats.buildingsRazed;
+          break;
+        case 'chauth_looted':
+          cur = Math.floor(hero.stats.chauthLooted);
+          break;
+        case 'survive_seconds':
+          cur = Math.floor(this.timeSec);
+          break;
+        case 'destroy_enemy_key':
+          cur = enemyHasKey ? 0 : 1;
+          break;
+      }
+
+      if (qState.completed) {
+        qState.current = qDef.target;
+        continue;
+      }
+      qState.current = Math.min(qDef.target, cur);
+      if (cur >= qDef.target) {
+        qState.completed = true;
+        qState.current = qDef.target;
+
+        if (qDef.rewardResources) {
+          hero.resources.food += qDef.rewardResources.food ?? 0;
+          hero.resources.wood += qDef.rewardResources.wood ?? 0;
+          hero.resources.gold += qDef.rewardResources.gold ?? 0;
+          hero.resources.stone += qDef.rewardResources.stone ?? 0;
+        }
+        if (qDef.rewardUnits && qDef.rewardUnits.length > 0) {
+          this.spawnCampaignWave(hero.id, qDef.rewardUnits, false);
+        }
+        if (qDef.onCompleteSpawnEnemyWave && qDef.onCompleteSpawnEnemyWave.length > 0 && enemyPlayer) {
+          this.spawnCampaignWave(enemyPlayer.id, qDef.onCompleteSpawnEnemyWave, true);
+        }
+        if (qDef.onCompleteDispatch) {
+          this.campaignDispatch = {
+            id: this.nextDispatchId++,
+            ...qDef.onCompleteDispatch,
+            createdAt: this.timeSec,
+          };
+        }
+        this.pushEvent({
+          playerId: hero.id,
+          kind: 'era_advance',
+          sfx: 'bell',
+          message: `✓ Quest Complete: ${qDef.title}!`,
+        });
+      }
+    }
+
+    // 4. Campaign Victory when all required quests are completed!
+    const requiredQuests = this.campaignQuests.filter((q) => !q.optional);
+    const allReqDone = requiredQuests.length > 0 && requiredQuests.every((q) => q.completed);
+    if (
+      allReqDone &&
+      (scenario.winMode === 'all_required_quests' || scenario.winMode === 'destroy_key_or_quests')
+    ) {
+      this.winnerTeam = hero.team;
+      this.victoryReason = `${scenario.title} Complete! ${scenario.historicalOutcome}`;
+      this.recordTimelineSample();
+      this.pushEvent({
+        kind: 'victory',
+        sfx: 'bell',
+        message: `Campaign Victory — ${scenario.title}!`,
+      });
+    }
+  }
+
   private checkVictoryConditions(): void {
+    if (this.winnerTeam !== null) return;
+    const scenario = this.scenarioId ? SCENARIOS[this.scenarioId] : undefined;
+    // In guided beginner missions with winMode='all_required_quests', don't end the mission before the player completes their quests!
+    if (scenario?.winMode === 'all_required_quests') {
+      const hero = this.players.get(this.campaignProtagonistId);
+      if (hero && !hero.defeated) {
+        const hasCitadel = Array.from(this.buildings.values()).some(
+          (b) => b.ownerId === hero.id && b.hp > 0 && (b.type === 'rajadhani' || b.isKeyObjective),
+        );
+        if (!hasCitadel) {
+          hero.defeated = true;
+          this.winnerTeam = 2;
+          this.victoryReason = 'Your Rajadhani Citadel has fallen! Try the mission again.';
+          this.recordTimelineSample();
+        }
+      }
+      return;
+    }
     for (const p of this.players.values()) {
       if (p.defeated) continue;
       const hasCitadel = Array.from(this.buildings.values()).some(
@@ -4927,6 +5296,12 @@ export class GameSimulation {
       winnerTeam: this.winnerTeam,
       victoryReason: this.victoryReason,
       wonderCountdown: this.wonderCountdown ? { ...this.wonderCountdown } : null,
+      campaignTitle: this.scenarioId ? SCENARIOS[this.scenarioId]?.title : undefined,
+      campaignQuests:
+        this.campaignQuests.length > 0
+          ? this.campaignQuests.map((q) => ({ ...q }))
+          : undefined,
+      campaignDispatch: this.campaignDispatch ? { ...this.campaignDispatch } : null,
       players: Array.from(this.players.values()),
       units: unitsOut,
       buildings: buildingsOut,

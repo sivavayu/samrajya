@@ -652,7 +652,7 @@ export class RTSInputController {
     const el = e.target as HTMLElement | null;
     this.pointerOverBlockingUi = Boolean(el?.closest?.('.modal-backdrop, .confirm-modal'));
     this.pointerOverHudControl = Boolean(
-      el?.closest?.('.hud-btn, .cmd-btn, .build-btn, .mini-btn, .minimap-panel, .bottom-hud, .top-hud'),
+      el?.closest?.('.hud-btn, .cmd-btn, .build-btn, .mini-btn, .minimap-panel, .bottom-hud, .top-hud, .quest-tracker, .campaign-dispatch'),
     );
     this.mousePos = { x: sx, y: sy };
     this.mouseScreen = { x: sx, y: sy };

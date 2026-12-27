@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BEGINNER_CAMPAIGNS,
   CIVILIZATIONS,
   CIVILIZATION_LIST,
+  HISTORICAL_SCENARIO_LIST,
   MAP_PRESET_LIST,
   PLAYER_COLORS,
-  SCENARIO_LIST,
+  SCENARIOS,
+  VETERAN_CAMPAIGNS,
   type AIDifficulty,
   type CivId,
   type GamePace,
@@ -14,6 +17,7 @@ import {
   type MapPresetId,
   type MatchConfig,
   type ScenarioDefinition,
+  type ScenarioId,
 } from '@samrajya/shared';
 import {
   checkServerHealth,
@@ -28,8 +32,29 @@ import { CodexModal } from './ui/CodexModal';
 import { GameView } from './ui/GameView';
 import { CivCrest } from './ui/HudIcons';
 import { LobbyView } from './ui/LobbyView';
-import { ScenarioModal } from './ui/ScenarioModal';
+import { SCENARIO_ART, ScenarioModal } from './ui/ScenarioModal';
 import { TechTreeModal } from './ui/TechTreeModal';
+
+const CAMPAIGN_STORAGE_KEY = 'samrajya_completed_campaigns_v1';
+
+function loadCompletedCampaigns(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(CAMPAIGN_STORAGE_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCompletedCampaigns(set: Set<string>): void {
+  try {
+    window.localStorage.setItem(CAMPAIGN_STORAGE_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // ignore storage quota / private mode
+  }
+}
 
 type Screen = 'menu' | 'lobby' | 'game';
 
@@ -42,16 +67,11 @@ interface ChatMsg {
 
 const ART_BASE = `${import.meta.env.BASE_URL}art/`;
 
-const SCENARIO_ART: Record<string, string> = {
-  tarain_1192: `${ART_BASE}scenario-tarain.jpg`,
-  raichur_1520: `${ART_BASE}scenario-raichur.jpg`,
-  panipat_1526: `${ART_BASE}scenario-panipat.jpg`,
-  pratapgad_1659: `${ART_BASE}scenario-pratapgad.jpg`,
-};
-
 export const App: React.FC = () => {
   const [screen, setScreen] = useState<Screen>('menu');
-  const [menuTab, setMenuTab] = useState<'skirmish' | 'scenarios' | 'multiplayer'>('skirmish');
+  const [menuTab, setMenuTab] = useState<'campaigns' | 'skirmish' | 'scenarios' | 'multiplayer'>('campaigns');
+  const [campaignTrackTab, setCampaignTrackTab] = useState<'beginner' | 'veteran'>('beginner');
+  const [completedCampaigns, setCompletedCampaigns] = useState<Set<string>>(() => loadCompletedCampaigns());
   const [codexOpen, setCodexOpen] = useState(false);
   const [techTreeOpen, setTechTreeOpen] = useState(false);
   const [activeScenarioModal, setActiveScenarioModal] = useState<ScenarioDefinition | null>(null);
@@ -215,7 +235,23 @@ export const App: React.FC = () => {
     );
   };
 
+  // Persist Campaign Victory medals when the player wins any campaign mission!
+  useEffect(() => {
+    if (!snapshot || snapshot.winnerTeam === null || !snapshot.scenarioId) return;
+    const me = snapshot.players.find((p) => p.id === playerId);
+    if (me && snapshot.winnerTeam === me.team) {
+      setCompletedCampaigns((prev) => {
+        if (prev.has(snapshot.scenarioId!)) return prev;
+        const next = new Set(prev);
+        next.add(snapshot.scenarioId!);
+        saveCompletedCampaigns(next);
+        return next;
+      });
+    }
+  }, [snapshot?.winnerTeam, snapshot?.scenarioId, playerId]);
+
   const launchSoloScenario = (scenario: ScenarioDefinition, chosenSideIdx: number) => {
+    const resolvedDiff = scenario.enemyAiDifficulty ?? aiDifficulty;
     const players: MatchConfig['players'] = scenario.sides.map((side, idx) => ({
       id: idx + 1,
       name: idx === chosenSideIdx ? `${playerName} (${side.rulerName})` : `${side.rulerName} (AI)`,
@@ -223,7 +259,7 @@ export const App: React.FC = () => {
       team: side.team,
       color: side.color,
       isAI: idx !== chosenSideIdx,
-      aiDifficulty,
+      aiDifficulty: resolvedDiff,
     }));
     setActiveScenarioModal(null);
     setChat([]);
@@ -233,13 +269,23 @@ export const App: React.FC = () => {
         mapPreset: scenario.mapPreset,
         scenarioId: scenario.id,
         mapSize: scenario.mapSize,
-        pace,
+        pace: scenario.track === 'beginner' ? 'blitz' : pace,
         seed: scenario.seed,
         allowAiTakeover: false,
         players,
       },
       chosenSideIdx + 1,
     );
+  };
+
+  const getNextCampaign = (scId?: ScenarioId): ScenarioDefinition | null => {
+    if (!scId) return null;
+    const bIdx = BEGINNER_CAMPAIGNS.findIndex((c) => c.id === scId);
+    if (bIdx >= 0 && bIdx < BEGINNER_CAMPAIGNS.length - 1) return BEGINNER_CAMPAIGNS[bIdx + 1];
+    if (bIdx === BEGINNER_CAMPAIGNS.length - 1) return VETERAN_CAMPAIGNS[0];
+    const vIdx = VETERAN_CAMPAIGNS.findIndex((c) => c.id === scId);
+    if (vIdx >= 0 && vIdx < VETERAN_CAMPAIGNS.length - 1) return VETERAN_CAMPAIGNS[vIdx + 1];
+    return null;
   };
 
   const handleHostRoom = () => {
@@ -296,6 +342,8 @@ export const App: React.FC = () => {
         .filter((b) => b.ownerId === playerId && b.built)
         .map((b) => b.type),
     );
+    const nextCampaign = getNextCampaign(snapshot.scenarioId);
+    const currentScenario = snapshot.scenarioId ? SCENARIOS[snapshot.scenarioId] : undefined;
     return (
       <>
         <GameView
@@ -305,6 +353,13 @@ export const App: React.FC = () => {
           isMultiplayer={!netRef.current?.getIsLocalMode()}
           pingMs={pingMs}
           chat={chat}
+          nextCampaignTitle={nextCampaign?.title}
+          onNextCampaign={
+            nextCampaign ? () => launchSoloScenario(nextCampaign, 0) : undefined
+          }
+          onReplayMission={
+            currentScenario ? () => launchSoloScenario(currentScenario, 0) : undefined
+          }
           onCommand={(cmd) => netRef.current?.sendCommand(cmd)}
           onSendChat={(text) => netRef.current?.sendWs({ type: 'chat', text })}
           onOpenCodex={() => setCodexOpen((v) => !v)}
@@ -407,6 +462,12 @@ export const App: React.FC = () => {
 
       <nav className="menu-tabs">
         <button
+          className={menuTab === 'campaigns' ? 'active' : ''}
+          onClick={() => setMenuTab('campaigns')}
+        >
+          📜 Campaigns (10 Quests)
+        </button>
+        <button
           className={menuTab === 'skirmish' ? 'active' : ''}
           onClick={() => setMenuTab('skirmish')}
         >
@@ -416,15 +477,126 @@ export const App: React.FC = () => {
           className={menuTab === 'scenarios' ? 'active' : ''}
           onClick={() => setMenuTab('scenarios')}
         >
-          🏰 Historical Conquest (4 Battles)
+          🏰 Historical Battles (4)
         </button>
         <button
           className={menuTab === 'multiplayer' ? 'active' : ''}
           onClick={() => setMenuTab('multiplayer')}
         >
-          🌐 Multiplayer &amp; LAN (2–8 Players)
+          🌐 Multiplayer &amp; LAN (2–8)
         </button>
       </nav>
+
+      {menuTab === 'campaigns' && (() => {
+        const beginnerDone = BEGINNER_CAMPAIGNS.filter((c) => completedCampaigns.has(c.id)).length;
+        const veteranDone = VETERAN_CAMPAIGNS.filter((c) => completedCampaigns.has(c.id)).length;
+        const list = campaignTrackTab === 'beginner' ? BEGINNER_CAMPAIGNS : VETERAN_CAMPAIGNS;
+        return (
+          <main className="campaigns-shell">
+            <div className="campaign-track-switcher">
+              <button
+                className={`track-card ${campaignTrackTab === 'beginner' ? 'active beginner' : ''}`}
+                onClick={() => setCampaignTrackTab('beginner')}
+              >
+                <div className="track-card-top">
+                  <span className="pill pill-emerald">FOR FIRST-TIME PLAYERS</span>
+                  <span className="track-progress">{beginnerDone} / 5 Conquered</span>
+                </div>
+                <h3>🌱 The Royal Path — Learn Sāmrājya</h3>
+                <p className="small muted">
+                  5 guided story campaigns inspired by Age of Empires II. Learn herding, irrigation, naval fleets, Wootz Steel, Relics, Castles, Town Bell, Topkhana artillery, and raising the Taj Mahal!
+                </p>
+              </button>
+
+              <button
+                className={`track-card ${campaignTrackTab === 'veteran' ? 'active veteran' : ''}`}
+                onClick={() => setCampaignTrackTab('veteran')}
+              >
+                <div className="track-card-top">
+                  <span className="pill pill-crimson">FOR VETERAN COMMANDERS</span>
+                  <span className="track-progress">{veteranDone} / 5 Conquered</span>
+                </div>
+                <h3>🔥 Chronicles of the Samrat — Master Campaigns</h3>
+                <p className="small muted">
+                  5 high-stakes legendary quests with escalating siege waves, amphibious armadas, Relic heists, artillery breakouts, and a two-act zero-gold Maratha guerrilla coronation!
+                </p>
+              </button>
+            </div>
+
+            <div className="campaign-missions-grid">
+              {list.map((c) => {
+                const done = completedCampaigns.has(c.id);
+                const lead = c.sides[0];
+                const leadCiv = CIVILIZATIONS[lead.civ];
+                return (
+                  <article
+                    key={c.id}
+                    className={`panel campaign-card ${done ? 'conquered' : ''}`}
+                    style={{ '--civ-accent': leadCiv.palette.banner } as React.CSSProperties}
+                  >
+                    <div
+                      className="campaign-card-art"
+                      style={{ backgroundImage: `url(${SCENARIO_ART[c.id] || `${ART_BASE}hero-keyart.jpg`})` }}
+                    >
+                      <div className="scenario-art-vignette" />
+                      <div className="campaign-card-top-badges">
+                        <span className={`pill ${campaignTrackTab === 'veteran' ? 'pill-crimson' : 'pill-emerald'}`}>
+                          {c.difficultyBadge}
+                        </span>
+                        <span className="pill subtle-pill">{c.year}</span>
+                        {done && <span className="pill pill-gold">★ VICTORY</span>}
+                      </div>
+                      <div className="campaign-card-civ-row">
+                        <CivCrest civ={lead.civ} color={lead.color} size={24} />
+                        <span>
+                          <strong>{leadCiv.name}</strong> · {lead.rulerName}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="campaign-card-body">
+                      <div className="campaign-title-row">
+                        <h3>{c.title}</h3>
+                        <span className="tiny muted">⏱ {c.estimatedMinutes}</span>
+                      </div>
+                      <p className="small muted">{c.briefing}</p>
+
+                      {c.teaches && (
+                        <div className="campaign-skills-row">
+                          {c.teaches.slice(0, 4).map((t, i) => (
+                            <span key={i} className="skill-chip">
+                              ✦ {t}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="campaign-quest-count tiny gold-text">
+                        📜 {c.quests?.length ?? 0} Interactive Quests · {c.location}
+                      </div>
+
+                      <div className="campaign-card-actions">
+                        <button
+                          className="btn-primary"
+                          onClick={() => launchSoloScenario(c, 0)}
+                        >
+                          {done ? '↺ Replay Mission' : '▶ Play Mission'}
+                        </button>
+                        <button
+                          className="btn-secondary"
+                          onClick={() => setActiveScenarioModal(c)}
+                        >
+                          Quest Briefing
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </main>
+        );
+      })()}
 
       {menuTab === 'skirmish' && (
         <main className="menu-grid">
@@ -552,7 +724,7 @@ export const App: React.FC = () => {
 
       {menuTab === 'scenarios' && (
         <main className="scenarios-grid">
-          {SCENARIO_LIST.map((sc) => (
+          {HISTORICAL_SCENARIO_LIST.map((sc) => (
             <article key={sc.id} className="panel scenario-card scenario-card-painted">
               <div
                 className="scenario-card-art"
@@ -712,6 +884,7 @@ export const App: React.FC = () => {
       {activeScenarioModal && (
         <ScenarioModal
           scenario={activeScenarioModal}
+          completed={completedCampaigns.has(activeScenarioModal.id)}
           onStartSolo={(sideIdx) => launchSoloScenario(activeScenarioModal, sideIdx)}
           onClose={() => setActiveScenarioModal(null)}
         />

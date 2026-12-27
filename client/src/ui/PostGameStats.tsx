@@ -4,6 +4,9 @@ import { CIVILIZATIONS, ERAS, type GameSnapshot } from '@samrajya/shared';
 interface PostGameStatsProps {
   snapshot: GameSnapshot;
   viewerPlayerId: number;
+  nextCampaignTitle?: string;
+  onNextCampaign?: () => void;
+  onReplayMission?: () => void;
   onReturnToMenu: () => void;
 }
 
@@ -20,6 +23,9 @@ const METRICS: Array<{ id: GraphMetric; label: string }> = [
 export const PostGameStats: React.FC<PostGameStatsProps> = ({
   snapshot,
   viewerPlayerId,
+  nextCampaignTitle,
+  onNextCampaign,
+  onReplayMission,
   onReturnToMenu,
 }) => {
   const [metric, setMetric] = useState<GraphMetric>('totalScore');
@@ -164,8 +170,18 @@ export const PostGameStats: React.FC<PostGameStatsProps> = ({
           </table>
         </div>
 
-        <div className="modal-footer">
-          <button className="btn-primary" onClick={onReturnToMenu}>
+        <div className="modal-footer" style={{ gap: 10 }}>
+          {onReplayMission && !won && (
+            <button className="btn-secondary" onClick={onReplayMission}>
+              ↺ Retry Mission
+            </button>
+          )}
+          {won && onNextCampaign && nextCampaignTitle && (
+            <button className="btn-primary" onClick={onNextCampaign}>
+              Next Campaign: {nextCampaignTitle} →
+            </button>
+          )}
+          <button className={won && onNextCampaign ? 'btn-secondary' : 'btn-primary'} onClick={onReturnToMenu}>
             Return to Imperial Court
           </button>
         </div>

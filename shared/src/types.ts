@@ -45,7 +45,41 @@ export type ScenarioId =
   | 'tarain_1192'
   | 'raichur_1520'
   | 'panipat_1526'
-  | 'pratapgad_1659';
+  | 'pratapgad_1659'
+  | 'learn_1_orugallu'
+  | 'learn_2_kaveri'
+  | 'learn_3_taragarh'
+  | 'learn_4_sahyadri'
+  | 'learn_5_agra'
+  | 'vet_1_warangal'
+  | 'vet_2_srivijaya'
+  | 'vet_3_chittor'
+  | 'vet_4_talikota'
+  | 'vet_5_surat';
+
+export type CampaignTrack = 'historical' | 'beginner' | 'veteran';
+
+export interface CampaignQuestState {
+  id: string;
+  title: string;
+  description: string;
+  hint?: string;
+  optional?: boolean;
+  completed: boolean;
+  failed?: boolean;
+  current: number;
+  target: number;
+  unitLabel?: string;
+}
+
+export interface CampaignDispatch {
+  id: number;
+  speaker: string;
+  role: string;
+  text: string;
+  tone: 'guide' | 'victory' | 'warning' | 'lore';
+  createdAt: number;
+}
 
 export type GamePace = 'classic' | 'blitz';
 export type AIDifficulty = 'easy' | 'medium' | 'hard';
@@ -530,6 +564,9 @@ export interface GameSnapshot {
   winnerTeam: number | null;
   victoryReason?: string;
   wonderCountdown?: WonderCountdownInfo | null;
+  campaignTitle?: string;
+  campaignQuests?: CampaignQuestState[];
+  campaignDispatch?: CampaignDispatch | null;
   players: PlayerState[];
   units: UnitState[];
   buildings: BuildingState[];

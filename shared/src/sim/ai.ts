@@ -1,6 +1,7 @@
 import { BUILDINGS } from '../data/buildings.js';
 import { CIVILIZATIONS } from '../data/civilizations.js';
 import { ERAS } from '../data/eras.js';
+import { SCENARIOS } from '../data/scenarios.js';
 import { TECHS } from '../data/techs.js';
 import { UNITS } from '../data/units.js';
 import type {
@@ -284,6 +285,8 @@ export class AIController {
       return;
     }
 
+    const scenario = sim.scenarioId ? SCENARIOS[sim.scenarioId] : undefined;
+    const aggressionDelay = scenario?.aiAggressionDelaySec ?? 0;
     const waveThreshold = sim.scenarioId
       ? 6
       : diff === 'hard'
@@ -294,7 +297,11 @@ export class AIController {
     const waveCooldown = diff === 'hard' ? 28 : diff === 'medium' ? 42 : 60;
     const idleMil = military.filter((m) => m.order.type === 'idle');
 
-    if (idleMil.length >= waveThreshold && sim.timeSec - st.lastWaveTime >= waveCooldown) {
+    if (
+      sim.timeSec >= aggressionDelay &&
+      idleMil.length >= waveThreshold &&
+      sim.timeSec - st.lastWaveTime >= waveCooldown
+    ) {
       const target = this.findEnemyTarget(sim, player.id, anchorX, anchorY);
       if (target) {
         st.lastWaveTime = sim.timeSec;
