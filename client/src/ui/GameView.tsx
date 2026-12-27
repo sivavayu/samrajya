@@ -5,6 +5,9 @@ import {
   BUILDING_LIST,
   CIVILIZATIONS,
   ERAS,
+  isBuildingAvailableForCiv,
+  isTechAvailableForCiv,
+  isUnitAvailableForCiv,
   TECHS,
   UNITS,
   type BuildingState,
@@ -438,7 +441,9 @@ export const GameView: React.FC<GameViewProps> = ({
   };
 
   // Bind live AoE II:DE Grid Hotkeys (Q W E R / A S D F / Z X C V / T / B / G) to the active command deck!
-  const visibleBuildItems = BUILDING_LIST.filter((b) => b.category === buildTab);
+  const visibleBuildItems = BUILDING_LIST.filter(
+    (b) => b.category === buildTab && (!me || isBuildingAvailableForCiv(me.civ, b.id)),
+  );
   gridHotkeyHandlerRef.current = (k: string): boolean => {
     if (wasdPan && (k === 'w' || k === 'a' || k === 's' || k === 'd')) return false;
 
@@ -548,7 +553,7 @@ export const GameView: React.FC<GameViewProps> = ({
       const actions: Array<() => void> = [];
       for (const uid of bDef.trains ?? []) {
         const uDef = UNITS[uid];
-        if (uDef.civOnly && uDef.civOnly !== me?.civ) continue;
+        if (me && !isUnitAvailableForCiv(me.civ, uid)) continue;
         actions.push(() => {
           const locked = (me?.era ?? 1) < uDef.era;
           const cost = getDiscountedUnitCost(uid);
@@ -570,6 +575,7 @@ export const GameView: React.FC<GameViewProps> = ({
         });
       }
       for (const tid of bDef.researches ?? []) {
+        if (me && !isTechAvailableForCiv(me.civ, tid)) continue;
         if (me?.techs.includes(tid)) continue;
         const tDef = TECHS[tid];
         actions.push(() => {
@@ -1514,7 +1520,7 @@ export const GameView: React.FC<GameViewProps> = ({
                   {/* Train Units */}
                   {bDef.trains?.map((uid) => {
                     const uDef = UNITS[uid];
-                    if (uDef.civOnly && uDef.civOnly !== me?.civ) return null;
+                    if (me && !isUnitAvailableForCiv(me.civ, uid)) return null;
                     const locked = (me?.era ?? 1) < uDef.era;
                     const cost = getDiscountedUnitCost(uid);
                     const hk = nextGridKey();
@@ -1563,6 +1569,7 @@ export const GameView: React.FC<GameViewProps> = ({
 
                   {/* Technologies */}
                   {bDef.researches?.map((tid) => {
+                    if (me && !isTechAvailableForCiv(me.civ, tid)) return null;
                     const tDef = TECHS[tid];
                     const done = me?.techs.includes(tid);
                     if (done) return null;

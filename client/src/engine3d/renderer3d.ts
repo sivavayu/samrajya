@@ -60,7 +60,11 @@ export class Renderer3D {
   private lastFog: FogSnapshot | null = null;
   private seenEffects = new Set<number>();
   private orderIndicators: OrderIndicator3D[] = [];
+  private playersById = new Map<number, PlayerState>();
+  private selectedAttackTargets = new Set<number>();
+  private baolisBuf: BuildingState[] = [];
   private animTime = 0;
+  private frameCounter = 0;
 
   // 3D ground-ghost mesh + crisp red/green wireframe outline for building & dragged wall line previews!
   private ghostMesh: THREE.Mesh;
@@ -78,11 +82,14 @@ export class Renderer3D {
       antialias: true,
       powerPreference: 'high-performance',
       alpha: false,
+      stencil: false,
     });
     // Cap 3D WebGL pixel ratio at 1.5x (cuts Retina GPU fragment load by ~44% during large skirmishes while keeping 2D HUD at 2x!)
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -192,12 +199,20 @@ export class Renderer3D {
     this.water.ensureMap(map, this.terrain, this.env.sunDir);
     this.fog.ensureMap(map);
 
-    // 2. Sync 3D Camera & texel-snapped Sun Shadow Frustum!
+    // 2. Sync 3D Camera & texel-snapped Sun Shadow Frustum (15 Hz smooth shadow cadence, instant on camera pan!)
     this.cam3d.syncFromState(cam, map);
-    this.env.updateShadowFocus(this.cam3d.target.x, this.cam3d.target.y, this.cam3d.target.z);
+    const shadowMoved = this.env.updateShadowFocus(this.cam3d.target.x, this.cam3d.target.y, this.cam3d.target.z);
+    this.frameCounter++;
+    if (shadowMoved || this.frameCounter % 4 === 0 || this.frameCounter <= 2) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
 
-    const playersById = new Map<number, PlayerState>();
-    for (const p of snapshot.players) playersById.set(p.id, p);
+    const playersById = this.playersById;
+    playersById.clear();
+    for (let i = 0; i < snapshot.players.length; i++) {
+      const p = snapshot.players[i];
+      playersById.set(p.id, p);
+    }
 
     // 3. Process newly arrived combat/economy/water effects once (skip offscreen particles for 60 FPS skirmishes!)
     for (const fx of snapshot.effects) {
@@ -259,22 +274,32 @@ export class Renderer3D {
       for (const fx of snapshot.effects) this.seenEffects.add(fx.id);
     }
 
-    const selectedAttackTargets = new Set<number>();
-    for (const u of snapshot.units) {
-      if (
-        overlay.selectedUnitIds.has(u.id) &&
-        (u.order.type === 'attack_unit' || u.order.type === 'attack_building') &&
-        u.order.targetId
-      ) {
-        selectedAttackTargets.add(u.order.targetId);
+    const selectedAttackTargets = this.selectedAttackTargets;
+    selectedAttackTargets.clear();
+    if (overlay.selectedUnitIds.size > 0) {
+      for (let i = 0; i < snapshot.units.length; i++) {
+        const u = snapshot.units[i];
+        if (
+          overlay.selectedUnitIds.has(u.id) &&
+          (u.order.type === 'attack_unit' || u.order.type === 'attack_building') &&
+          u.order.targetId
+        ) {
+          selectedAttackTargets.add(u.order.targetId);
+        }
       }
     }
 
     // 4. Update all 3D World Subsystems!
+    const benchOn = Boolean((window as unknown as { __SAMRAJYA_BENCH__?: boolean }).__SAMRAJYA_BENCH__);
+    const t0 = benchOn ? performance.now() : 0;
     this.terrain.update(this.animTime, snapshot.buildings);
-    this.water.update(dtSec, this.animTime, cam.zoom, map, snapshot.units, snapshot.resources);
-    this.buildings.sync(snapshot.buildings, playersById, this.terrain, this.animTime);
-    this.props.sync(snapshot.resources, map.preset, this.terrain, this.animTime, snapshot.timeSec);
+    const t1 = benchOn ? performance.now() : 0;
+    this.water.update(dtSec, this.animTime, cam.zoom, map, snapshot.units, snapshot.resources, cam.worldX, cam.worldY);
+    const t2 = benchOn ? performance.now() : 0;
+    this.buildings.sync(snapshot.buildings, playersById, this.terrain, this.animTime, this.cam3d.camera);
+    const t3 = benchOn ? performance.now() : 0;
+    this.props.sync(snapshot.resources, map.preset, this.terrain, this.animTime, snapshot.timeSec, map.width, map.height, this.cam3d.camera);
+    const t4 = benchOn ? performance.now() : 0;
     this.units.sync(
       snapshot.units,
       playersById,
@@ -306,9 +331,13 @@ export class Renderer3D {
       (_u, sx, sy, sz, yaw, comboIdx) => {
         this.vfx.emitSlashArc(sx, sy, sz, yaw, comboIdx);
       },
+      this.cam3d.camera,
     );
+    const t5 = benchOn ? performance.now() : 0;
     this.vfx.syncProjectilesAndEffects(snapshot.projectiles, snapshot.effects, this.terrain, map, snapshot.timeSec, dtSec);
+    const t6 = benchOn ? performance.now() : 0;
     this.fog.update(this.lastFog, dtSec);
+    const t7 = benchOn ? performance.now() : 0;
 
     // 3D Multi-Tile Dragged Wall Line Preview OR Single Building Placement Ghost (Bright Red + Wireframe when blocked!)
     const wallLine = overlay.wallLinePreview;
@@ -392,10 +421,36 @@ export class Renderer3D {
     }
 
     // 5. Render the Full 3D PBR World via WebGL2!
+    const t8 = benchOn ? performance.now() : 0;
     this.renderer.render(this.scene, this.cam3d.camera);
+    const t9 = benchOn ? performance.now() : 0;
 
     // 6. Render Crisp Retina 2D Tactical HUD Overlay (Health bars, drag-box, order rings, tooltips, popups!)
     this.drawTacticalOverlay2D(hudCtx, map, snapshot, playersById, viewerPlayerId, cam, overlay);
+    if (benchOn) {
+      const t10 = performance.now();
+      const w = window as unknown as { __SAMRAJYA_PERF_FRAMES__?: unknown[] };
+      if (!w.__SAMRAJYA_PERF_FRAMES__) w.__SAMRAJYA_PERF_FRAMES__ = [];
+      w.__SAMRAJYA_PERF_FRAMES__.push({
+        terrainMs: t1 - t0,
+        waterMs: t2 - t1,
+        buildingsMs: t3 - t2,
+        propsMs: t4 - t3,
+        unitsMs: t5 - t4,
+        vfxMs: t6 - t5,
+        fogMs: t7 - t6,
+        webglRenderMs: t9 - t8,
+        hud2dMs: t10 - t9,
+        totalMs: t10 - t0,
+        calls: this.renderer.info.render.calls,
+        triangles: this.renderer.info.render.triangles,
+        geometries: this.renderer.info.memory.geometries,
+        textures: this.renderer.info.memory.textures,
+        unitsCount: snapshot.units.length,
+        buildingsCount: snapshot.buildings.length,
+        resourcesCount: snapshot.resources.length,
+      });
+    }
   }
 
   private drawTacticalOverlay2D(
@@ -408,9 +463,22 @@ export class Renderer3D {
     overlay: RenderOverlayState,
   ): void {
     ctx.clearRect(0, 0, cam.viewWidth, cam.viewHeight);
-    this.orderIndicators = this.orderIndicators.filter((ind) => this.animTime - ind.createdAt < ind.duration);
+    // In-place compaction of expired order indicators (zero array allocation!)
+    let oiW = 0;
+    for (let i = 0; i < this.orderIndicators.length; i++) {
+      const ind = this.orderIndicators[i];
+      if (this.animTime - ind.createdAt < ind.duration) {
+        this.orderIndicators[oiW++] = ind;
+      }
+    }
+    this.orderIndicators.length = oiW;
 
-    const baolis = snapshot.buildings.filter((b) => b.built && b.type === 'baoli');
+    const baolis = this.baolisBuf;
+    baolis.length = 0;
+    for (let i = 0; i < snapshot.buildings.length; i++) {
+      const b = snapshot.buildings[i];
+      if (b.built && b.type === 'baoli') baolis.push(b);
+    }
 
     // A. Right-click Order Indicators (crisp AoE green/gold/red chevrons & rings!)
     for (const ind of this.orderIndicators) {

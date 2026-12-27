@@ -174,7 +174,7 @@ export class UnitMeshLibrary {
     ], 11));
 
     // Curved laminated steel shoulder Pauldron cup
-    const paul = new THREE.SphereGeometry(0.088, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.62);
+    const paul = new THREE.SphereGeometry(0.088, 7, 5, 0, Math.PI * 2, 0, Math.PI * 0.62);
     paul.scale(1.1, 0.9, 1.0);
     this.pauldron = this.reg(paul);
 
@@ -219,7 +219,7 @@ export class UnitMeshLibrary {
     ], 0.024, 0.006, 10, 6));
 
     // Flowing royal warrior cape behind shoulders
-    const capeG = new THREE.PlaneGeometry(0.32, 0.56, 4, 6);
+    const capeG = new THREE.PlaneGeometry(0.32, 0.56, 3, 4);
     const cp = capeG.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < cp.count; i++) {
       const x = cp.getX(i);
@@ -315,7 +315,7 @@ export class UnitMeshLibrary {
     axeShape.quadraticCurveTo(0.08, 0.06, 0.02, 0.035);
     axeShape.lineTo(-0.02, 0.035);
     axeShape.closePath();
-    const axeG = new THREE.ExtrudeGeometry(axeShape, { depth: 0.024, bevelEnabled: true, bevelSize: 0.005, bevelThickness: 0.005, bevelSegments: 2 });
+    const axeG = new THREE.ExtrudeGeometry(axeShape, { depth: 0.024, bevelEnabled: false, curveSegments: 5 });
     axeG.translate(0, 0, -0.012);
     this.axeBlade = this.reg(axeG);
 
@@ -491,7 +491,7 @@ export class UnitMeshLibrary {
     earShape.quadraticCurveTo(0.28, -0.18, 0.12, -0.24);
     earShape.quadraticCurveTo(0.02, -0.22, 0, -0.10);
     earShape.closePath();
-    const earG = new THREE.ExtrudeGeometry(earShape, { depth: 0.032, bevelEnabled: true, bevelSize: 0.012, bevelThickness: 0.012, bevelSegments: 2 });
+    const earG = new THREE.ExtrudeGeometry(earShape, { depth: 0.036, bevelEnabled: false, curveSegments: 6 });
     earG.rotateY(-Math.PI * 0.42);
     this.elephantEar = this.reg(earG);
 
@@ -635,7 +635,7 @@ export class UnitMeshLibrary {
     can.rotateX(Math.PI * 0.5);
     this.cannonBarrel = this.reg(can);
 
-    const wh = new THREE.TorusGeometry(0.26, 0.042, 8, 18);
+    const wh = new THREE.TorusGeometry(0.26, 0.042, 6, 12);
     wh.rotateY(Math.PI * 0.5);
     this.spokedWheel = this.reg(wh);
   }
@@ -653,7 +653,9 @@ export class UnitMeshLibrary {
     sz = 1,
   ): THREE.BufferGeometry {
     const v2 = pts.map(([r, y]) => new THREE.Vector2(Math.max(0.001, r), y));
-    const g = new THREE.LatheGeometry(v2, segs);
+    // Compact smooth-shaded anatomical LOD (visually identical smooth curves at RTS scale, 2x fewer skinned tris!)
+    const optSegs = Math.max(6, Math.round(segs * 0.52));
+    const g = new THREE.LatheGeometry(v2, optSegs);
     if (sx !== 1 || sy !== 1 || sz !== 1) g.scale(sx, sy, sz);
     g.computeVertexNormals();
     return g;
@@ -668,22 +670,24 @@ export class UnitMeshLibrary {
     radialSegs: number,
     symmetricTaper = false,
   ): THREE.BufferGeometry {
+    const tSegs = Math.max(4, Math.round(tubularSegs * 0.55));
+    const rSegs = Math.max(5, Math.round(radialSegs * 0.55));
     const curve = new THREE.CatmullRomCurve3(points);
-    const frames = curve.computeFrenetFrames(tubularSegs, false);
+    const frames = curve.computeFrenetFrames(tSegs, false);
     const positions: number[] = [];
     const indices: number[] = [];
     const uvs: number[] = [];
 
-    for (let i = 0; i <= tubularSegs; i++) {
-      const t = i / tubularSegs;
+    for (let i = 0; i <= tSegs; i++) {
+      const t = i / tSegs;
       const p = curve.getPointAt(t);
       const N = frames.normals[i];
       const B = frames.binormals[i];
       const r = symmetricTaper
         ? rStart + (rEnd - rStart) * Math.sin(t * Math.PI)
         : rStart + (rEnd - rStart) * t;
-      for (let j = 0; j <= radialSegs; j++) {
-        const u = j / radialSegs;
+      for (let j = 0; j <= rSegs; j++) {
+        const u = j / rSegs;
         const ang = u * Math.PI * 2;
         const cs = Math.cos(ang);
         const sn = Math.sin(ang);
@@ -695,9 +699,9 @@ export class UnitMeshLibrary {
         uvs.push(u, t);
       }
     }
-    const stride = radialSegs + 1;
-    for (let i = 0; i < tubularSegs; i++) {
-      for (let j = 0; j < radialSegs; j++) {
+    const stride = rSegs + 1;
+    for (let i = 0; i < tSegs; i++) {
+      for (let j = 0; j < rSegs; j++) {
         const a = i * stride + j;
         const b = (i + 1) * stride + j;
         const c = (i + 1) * stride + j + 1;
@@ -716,7 +720,7 @@ export class UnitMeshLibrary {
   /** Sculpted flattened curved ribbon-blade along a 3D spine (curved Talwar saber, hoe, chamfron, mane!) */
   private makeCurvedBlade(points: THREE.Vector3[], width: number, thickness: number): THREE.BufferGeometry {
     const curve = new THREE.CatmullRomCurve3(points);
-    const segs = 12;
+    const segs = 7;
     const positions: number[] = [];
     const indices: number[] = [];
     const uvs: number[] = [];
@@ -763,24 +767,25 @@ export class UnitMeshLibrary {
     stations: Array<[number, number, number, number]>,
     radialSegs: number,
   ): THREE.BufferGeometry {
+    const rSegs = Math.max(7, Math.round(radialSegs * 0.52));
     const positions: number[] = [];
     const indices: number[] = [];
     const uvs: number[] = [];
     const rows = stations.length;
-    const stride = radialSegs + 1;
+    const stride = rSegs + 1;
 
     for (let i = 0; i < rows; i++) {
       const [z, cy, rx, ry] = stations[i];
       const v = i / (rows - 1);
-      for (let j = 0; j <= radialSegs; j++) {
-        const u = j / radialSegs;
+      for (let j = 0; j <= rSegs; j++) {
+        const u = j / rSegs;
         const ang = u * Math.PI * 2;
         positions.push(Math.cos(ang) * rx, cy + Math.sin(ang) * ry, z);
         uvs.push(u, v);
       }
     }
     for (let i = 0; i < rows - 1; i++) {
-      for (let j = 0; j < radialSegs; j++) {
+      for (let j = 0; j < rSegs; j++) {
         const a = i * stride + j;
         const b = (i + 1) * stride + j;
         const c = (i + 1) * stride + j + 1;

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   BUILDINGS,
   CIVILIZATIONS,
@@ -8,6 +9,7 @@ import {
   type PlayerState,
 } from '@samrajya/shared';
 import { WATER_Y } from './camera3d';
+import { mergeArchitecturalMeshesByTexture, mergeStaticMeshesByMaterial } from './meshMerge3d';
 import type { PbrTextureLibrary } from './pbrTextures';
 import type { Terrain3D } from './terrain3d';
 
@@ -18,12 +20,19 @@ interface BuildingInstance3D {
   monumentGroup: THREE.Group;
   scaffoldGroup: THREE.Group | null;
   clipPlane: THREE.Plane;
-  banners: THREE.Mesh[];
+  bannerOffsets: Array<{ x: number; y: number; z: number }>;
+  teamColor: string;
   hoistBlock: THREE.Mesh | null;
-  torchLights: THREE.PointLight[];
+  glowHalos: THREE.Mesh[];
   baseY: number;
   maxHeight: number;
   wasBuilt: boolean;
+}
+
+interface BuiltBuildingTemplate {
+  monumentTemplate: THREE.Group;
+  bannerOffsets: Array<{ x: number; y: number; z: number }>;
+  maxHeight: number;
 }
 
 /**
@@ -41,10 +50,60 @@ interface BuildingInstance3D {
 export class Buildings3DManager {
   readonly group = new THREE.Group();
   private instances = new Map<number, BuildingInstance3D>();
+  private builtTemplates = new Map<string, BuiltBuildingTemplate>();
   private sharedMaterials = new Map<string, THREE.MeshStandardMaterial>();
+  private mergedPbrMats = new Map<string, THREE.MeshStandardMaterial>();
+  private sharedBasicMats = new Map<string, THREE.MeshBasicMaterial>();
   private sharedGeoms = new Map<string, THREE.BufferGeometry>();
+  private sharedGeomSet = new Set<THREE.BufferGeometry>();
+  private templateGeomSet = new Set<THREE.BufferGeometry>();
+  private aliveIds = new Set<number>();
+  private baolisBuf: BuildingState[] = [];
+  private readonly frustum = new THREE.Frustum();
+  private readonly projScreenMat = new THREE.Matrix4();
+  private readonly cullSphere = new THREE.Sphere();
 
-  constructor(private readonly pbr: PbrTextureLibrary) {}
+  // Single GPU InstancedMesh for ALL fluttering flags across ALL buildings (0 per-building flag draw calls!)
+  private bannerWindUniform = { value: 0 };
+  private bannerGeom: THREE.PlaneGeometry;
+  private bannerMat: THREE.MeshStandardMaterial;
+  private bannerPool: THREE.InstancedMesh | null = null;
+  private bannerDummy = new THREE.Object3D();
+  private bannerColor = new THREE.Color();
+  private bannerCountLast = -1;
+  private bannerSigLast = 0;
+
+  // Consolidated static mesh batch across ALL built buildings on the map (50-200 buildings -> ~6 draw calls!)
+  private staticBuiltBatch = new THREE.Group();
+  private staticBatchDirty = false;
+
+  constructor(private readonly pbr: PbrTextureLibrary) {
+    this.group.add(this.staticBuiltBatch);
+    this.staticBuiltBatch.matrixAutoUpdate = false;
+    this.staticBuiltBatch.updateMatrix();
+    this.bannerGeom = new THREE.PlaneGeometry(0.56, 0.28, 3, 1);
+    this.bannerGeom.translate(0.28, 0, 0);
+    this.bannerMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      roughness: 0.58,
+      side: THREE.DoubleSide,
+    });
+    const uTime = this.bannerWindUniform;
+    this.bannerMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uBannerTime = uTime;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform float uBannerTime;')
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          #ifdef USE_INSTANCING
+            vec3 bOrg = (instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+            float tip = clamp(transformed.x / 0.56, 0.0, 1.0);
+            transformed.z += sin(uBannerTime * 5.2 + bOrg.x * 1.3 + bOrg.z * 0.9 - tip * 3.2) * 0.12 * tip;
+          #endif`,
+        );
+    };
+  }
 
   private getMat(key: string, factory: () => THREE.MeshStandardMaterial): THREE.MeshStandardMaterial {
     let m = this.sharedMaterials.get(key);
@@ -55,11 +114,21 @@ export class Buildings3DManager {
     return m;
   }
 
+  private getBasicMat(key: string, factory: () => THREE.MeshBasicMaterial): THREE.MeshBasicMaterial {
+    let m = this.sharedBasicMats.get(key);
+    if (!m) {
+      m = factory();
+      this.sharedBasicMats.set(key, m);
+    }
+    return m;
+  }
+
   private getGeom(key: string, factory: () => THREE.BufferGeometry): THREE.BufferGeometry {
     let g = this.sharedGeoms.get(key);
     if (!g) {
       g = factory();
       this.sharedGeoms.set(key, g);
+      this.sharedGeomSet.add(g);
     }
     return g;
   }
@@ -105,11 +174,27 @@ export class Buildings3DManager {
     playersById: Map<number, PlayerState>,
     terrain3d: Terrain3D,
     animTime: number,
+    camera?: THREE.PerspectiveCamera,
   ): void {
-    const aliveIds = new Set<number>();
-    const baolis = buildings.filter((b) => b.built && b.type === 'baoli');
+    const aliveIds = this.aliveIds;
+    aliveIds.clear();
+    this.bannerWindUniform.value = animTime;
+    const baolis = this.baolisBuf;
+    baolis.length = 0;
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i];
+      if (b.built && b.type === 'baoli') baolis.push(b);
+    }
 
-    for (const b of buildings) {
+    let useFrustum = false;
+    if (camera) {
+      this.projScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this.frustum.setFromProjectionMatrix(this.projScreenMat);
+      useFrustum = true;
+    }
+
+    for (let bi = 0; bi < buildings.length; bi++) {
+      const b = buildings[bi];
       aliveIds.add(b.id);
       const owner = playersById.get(b.ownerId);
       const civId: CivId = owner?.civ ?? 'chola';
@@ -120,25 +205,59 @@ export class Buildings3DManager {
 
       const cx = b.tileX + b.size * 0.5;
       const cz = b.tileY + b.size * 0.5;
-      const isIrrigated = Boolean(
-        BUILDINGS[b.type].isFarm &&
-          baolis.some(
-            (bl) =>
-              bl.ownerId === b.ownerId &&
-              Math.hypot(bl.tileX + bl.size * 0.5 - cx, bl.tileY + bl.size * 0.5 - cz) <=
-                (hasEri ? 9.5 : 7.5),
-          ),
-      );
+      let isIrrigated = false;
+      if (BUILDINGS[b.type].isFarm && baolis.length > 0) {
+        const radSq = hasEri ? 90.25 : 56.25;
+        for (let k = 0; k < baolis.length; k++) {
+          const bl = baolis[k];
+          if (bl.ownerId !== b.ownerId) continue;
+          const dx = bl.tileX + bl.size * 0.5 - cx;
+          const dz = bl.tileY + bl.size * 0.5 - cz;
+          if (dx * dx + dz * dz <= radSq) {
+            isIrrigated = true;
+            break;
+          }
+        }
+      }
 
-      const variantKey = `${b.type}|${civId}|${teamColor}|e${era}|m${hasMasonry ? 1 : 0}|i${isIrrigated ? 1 : 0}|g${b.gateOpen ? 1 : 0}`;
+      const variantKey = `${b.type}|${civId}|${teamColor}|e${era}|m${hasMasonry ? 1 : 0}|i${isIrrigated ? 1 : 0}|g${b.gateOpen ? 1 : 0}|b${b.built ? 1 : 0}`;
       let inst = this.instances.get(b.id);
 
       if (!inst || inst.key !== variantKey) {
-        if (inst) this.removeInstance(inst);
+        if (inst) {
+          if (inst.wasBuilt) this.staticBatchDirty = true;
+          this.removeInstance(inst);
+        }
         const baseY = b.type === 'bandar' ? WATER_Y : terrain3d.sampleHeight(cx, cz);
         inst = this.createBuilding3D(b, civId, teamColor, era, hasMasonry, isIrrigated, baseY, variantKey);
         this.instances.set(b.id, inst);
-        this.group.add(inst.root);
+        if (b.built) {
+          // Built monuments render through consolidated `staticBuiltBatch` (~6 draw calls total for entire map!);
+          // only mount glow halos directly when present!
+          inst.root.updateMatrixWorld(true);
+          if (inst.glowHalos.length > 0) {
+            inst.monumentGroup.traverse((o) => {
+              if (o instanceof THREE.Mesh && !o.userData.isGlowHalo) o.visible = false;
+            });
+            this.group.add(inst.root);
+          }
+          this.staticBatchDirty = true;
+        } else {
+          this.group.add(inst.root);
+        }
+      }
+
+      // Shadow-safe generous frustum culling for unfinished buildings & animated glow halos!
+      if (!b.built || inst.glowHalos.length > 0) {
+        if (useFrustum) {
+          this.cullSphere.center.set(cx, inst.baseY + inst.maxHeight * 0.4, cz);
+          this.cullSphere.radius = b.size + 7.5;
+          if (!this.frustum.intersectsSphere(this.cullSphere)) {
+            inst.root.visible = false;
+            continue;
+          }
+          inst.root.visible = true;
+        }
       }
 
       // Live real-time 3D rising construction animation!
@@ -166,23 +285,80 @@ export class Buildings3DManager {
         }
       }
 
-      // Animate fluttering 3D flags in global wind!
-      for (let i = 0; i < inst.banners.length; i++) {
-        const flag = inst.banners[i];
-        flag.rotation.y = Math.sin(animTime * 4.4 + b.id + i * 1.3) * 0.24 + 0.25;
-      }
-
-      // Flicker Era 4 torch braziers & Topkhana/Lohakara forge glow!
-      for (let i = 0; i < inst.torchLights.length; i++) {
-        const lt = inst.torchLights[i];
-        lt.intensity = 1.65 + Math.sin(animTime * 14 + b.id * 3 + i * 2.1) * 0.42;
+      // Subtle flickering emissive glow halo on Era 4 torches, harbor beacons & forge hearths!
+      for (let i = 0; i < inst.glowHalos.length; i++) {
+        const halo = inst.glowHalos[i];
+        const s = 0.92 + Math.sin(animTime * 13 + b.id * 3 + i * 2.1) * 0.14;
+        halo.scale.setScalar(s);
       }
     }
 
     for (const [id, inst] of this.instances) {
       if (!aliveIds.has(id)) {
+        if (inst.wasBuilt) this.staticBatchDirty = true;
         this.removeInstance(inst);
         this.instances.delete(id);
+      }
+    }
+
+    if (this.staticBatchDirty) {
+      this.staticBatchDirty = false;
+      this.rebuildStaticBuiltBatch();
+    }
+
+    // Batch ALL visible building banners into ONE GPU InstancedMesh (re-uploads ONLY when buildings change!)
+    let bSig = 2166136261 | 0;
+    let totalBanners = 0;
+    for (const inst of this.instances.values()) {
+      const n = inst.bannerOffsets.length;
+      if (n === 0) continue;
+      totalBanners += n;
+      bSig = Math.imul(bSig ^ (inst.id * 31 + n), 16777619) | 0;
+    }
+    if (totalBanners !== this.bannerCountLast || bSig !== this.bannerSigLast) {
+      this.bannerCountLast = totalBanners;
+      this.bannerSigLast = bSig;
+      if (totalBanners === 0) {
+        if (this.bannerPool) this.bannerPool.visible = false;
+      } else {
+        if (!this.bannerPool || totalBanners > this.bannerPool.instanceMatrix.count) {
+          if (this.bannerPool) {
+            this.group.remove(this.bannerPool);
+            this.bannerPool.dispose();
+          }
+          const cap = Math.max(32, Math.ceil(totalBanners * 1.5));
+          this.bannerPool = new THREE.InstancedMesh(this.bannerGeom, this.bannerMat, cap);
+          this.bannerPool.castShadow = false;
+          this.bannerPool.receiveShadow = false;
+          this.bannerPool.frustumCulled = false;
+          this.bannerPool.matrixAutoUpdate = false;
+          this.bannerPool.updateMatrix();
+          this.group.add(this.bannerPool);
+        }
+        const dummy = this.bannerDummy;
+        const col = this.bannerColor;
+        let idx = 0;
+        for (const inst of this.instances.values()) {
+          if (inst.bannerOffsets.length === 0) continue;
+          const rx = inst.root.position.x;
+          const ry = inst.root.position.y;
+          const rz = inst.root.position.z;
+          col.set(inst.teamColor);
+          for (let i = 0; i < inst.bannerOffsets.length; i++) {
+            const off = inst.bannerOffsets[i];
+            dummy.position.set(rx + off.x, ry + off.y, rz + off.z);
+            dummy.rotation.set(0, 0.25, 0);
+            dummy.scale.set(1, 1, 1);
+            dummy.updateMatrix();
+            this.bannerPool.setMatrixAt(idx, dummy.matrix);
+            this.bannerPool.setColorAt(idx, col);
+            idx++;
+          }
+        }
+        this.bannerPool.visible = true;
+        this.bannerPool.count = idx;
+        this.bannerPool.instanceMatrix.needsUpdate = true;
+        if (this.bannerPool.instanceColor) this.bannerPool.instanceColor.needsUpdate = true;
       }
     }
   }
@@ -205,11 +381,48 @@ export class Buildings3DManager {
     root.position.set(cx, baseY, cz);
 
     const clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), b.built ? 9999 : baseY + 0.35);
+
+    // Fast O(1) GPU-shared template clone for built buildings (0 new geometry allocations!)
+    if (b.built) {
+      const cached = this.builtTemplates.get(key);
+      if (cached) {
+        const monumentGroup = cached.monumentTemplate.clone(true);
+        root.add(monumentGroup);
+        const glowHalos: THREE.Mesh[] = [];
+        root.updateMatrixWorld(true);
+        root.matrixAutoUpdate = false;
+        monumentGroup.matrixAutoUpdate = false;
+        monumentGroup.traverse((obj) => {
+          if (obj instanceof THREE.Mesh) {
+            if (obj.userData.isGlowHalo) glowHalos.push(obj);
+            else obj.matrixAutoUpdate = false;
+          } else {
+            obj.matrixAutoUpdate = false;
+          }
+        });
+        return {
+          id: b.id,
+          key,
+          root,
+          monumentGroup,
+          scaffoldGroup: null,
+          clipPlane,
+          bannerOffsets: cached.bannerOffsets,
+          teamColor,
+          hoistBlock: null,
+          glowHalos,
+          baseY,
+          maxHeight: cached.maxHeight,
+          wasBuilt: true,
+        };
+      }
+    }
+
     const monumentGroup = new THREE.Group();
     root.add(monumentGroup);
 
-    const banners: THREE.Mesh[] = [];
-    const torchLights: THREE.PointLight[] = [];
+    const bannerOffsets: Array<{ x: number; y: number; z: number }> = [];
+    const glowHalos: THREE.Mesh[] = [];
 
     // Civilization-authentic PBR materials!
     const useMarble = era >= 3 && (arch === 'mughal_pietradura' || arch === 'sultanate_dome');
@@ -406,21 +619,31 @@ export class Buildings3DManager {
       return m;
     };
 
+    const addGlowHalo = (x: number, y: number, z: number, color: string, radius = 0.28) => {
+      const geom = this.getGeom('glow_halo_unit', () => new THREE.SphereGeometry(1, 10, 8));
+      const mat = this.getBasicMat(`halo_${color}`, () =>
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.34,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      );
+      const halo = new THREE.Mesh(geom, mat);
+      halo.position.set(x, y, z);
+      halo.scale.setScalar(radius);
+      halo.castShadow = false;
+      halo.receiveShadow = false;
+      halo.userData.isGlowHalo = true;
+      monumentGroup.add(halo);
+      glowHalos.push(halo);
+    };
+
     const addBanner = (x: number, y: number, z: number, tall = 1.1) => {
       addMesh(new THREE.CylinderGeometry(0.025, 0.032, tall, 6), woodMat, x, y + tall * 0.5, z);
       addMesh(new THREE.SphereGeometry(0.055, 8, 6), goldMat, x, y + tall + 0.03, z);
-      const fGeom = new THREE.PlaneGeometry(0.56, 0.28);
-      fGeom.translate(0.28, 0, 0);
-      const fMat = new THREE.MeshStandardMaterial({
-        color: teamColor,
-        roughness: 0.58,
-        side: THREE.DoubleSide,
-      });
-      const flag = new THREE.Mesh(fGeom, fMat);
-      flag.position.set(x, y + tall - 0.16, z);
-      flag.castShadow = true;
-      monumentGroup.add(flag);
-      banners.push(flag);
+      bannerOffsets.push({ x, y: y + tall - 0.16, z });
     };
 
     const S = b.size;
@@ -490,8 +713,7 @@ export class Buildings3DManager {
     if (BUILDINGS[b.type].isFarm) {
       // === KHET FARM: 3D Plowed Soil Furrows + Swaying Rice/Wheat Crop Rows! ===
       maxHeight = 0.6;
-      const farmBase = new THREE.Mesh(
-        new THREE.BoxGeometry(S * 0.94, 0.12, S * 0.94),
+      const farmBaseMat = this.getMat(`farm_base_${isIrrigated ? 1 : 0}`, () =>
         new THREE.MeshStandardMaterial({
           map: this.pbr.plowedFarmTex.map,
           normalMap: this.pbr.plowedFarmTex.normalMap,
@@ -499,14 +721,17 @@ export class Buildings3DManager {
           roughness: 0.94,
         }),
       );
+      const farmBase = new THREE.Mesh(new THREE.BoxGeometry(S * 0.94, 0.12, S * 0.94), farmBaseMat);
       farmBase.position.y = 0.02;
       farmBase.receiveShadow = true;
       monumentGroup.add(farmBase);
 
-      const cropMat = new THREE.MeshStandardMaterial({
-        color: isIrrigated ? '#64b842' : '#d8b648',
-        roughness: 0.85,
-      });
+      const cropMat = this.getMat(`farm_crop_${isIrrigated ? 1 : 0}`, () =>
+        new THREE.MeshStandardMaterial({
+          color: isIrrigated ? '#64b842' : '#d8b648',
+          roughness: 0.85,
+        }),
+      );
       for (let r = -2; r <= 2; r++) {
         const row = new THREE.Mesh(new THREE.BoxGeometry(S * 0.82, 0.22, 0.14), cropMat);
         row.position.set(0, 0.16, r * 0.34);
@@ -600,21 +825,11 @@ export class Buildings3DManager {
       // Era 4 Mounted Parapet Cannons + Flickering Entrance Torch Braziers!
       if (era >= 4 && b.built) {
         const bOff = S * 0.44;
+        const flameMat = this.getBasicMat('torch_flame', () => new THREE.MeshBasicMaterial({ color: '#ffbb38' }));
         for (const [bx, bz] of [[-0.55, bOff], [0.55, bOff]]) {
           addMesh(new THREE.CylinderGeometry(0.08, 0.05, 0.34, 8), bronzeMat, bx, 0.5, bz);
-          const flame = addMesh(
-            new THREE.ConeGeometry(0.08, 0.2, 7),
-            new THREE.MeshBasicMaterial({ color: '#ffbb38' }),
-            bx,
-            0.74,
-            bz,
-            false,
-          );
-          void flame;
-          const pt = new THREE.PointLight('#ff962e', 1.7, 5.5, 1.6);
-          pt.position.set(bx, 0.95, bz);
-          monumentGroup.add(pt);
-          torchLights.push(pt);
+          addMesh(new THREE.ConeGeometry(0.08, 0.2, 7), flameMat, bx, 0.74, bz, false);
+          addGlowHalo(bx, 0.8, bz, '#ff9a2e', 0.26);
         }
         // Mounted rooftop bronze parapet cannon
         const bar = addMesh(new THREE.CylinderGeometry(0.055, 0.08, 0.65, 8), bronzeMat, 0.65, 1.54, 0.65);
@@ -650,21 +865,12 @@ export class Buildings3DManager {
       // Trade cargo crates & wooden loading crane arm
       addMesh(new THREE.BoxGeometry(0.38, 0.34, 0.38), woodMat, 0.55, deckY + 0.24, 0.48);
       addMesh(new THREE.BoxGeometry(0.32, 0.26, 0.32), woodMat, 0.18, deckY + 0.2, 0.62);
-      // Glowing Brass Harbor Beacon Lantern + PointLight reflecting on the river!
+      // Glowing Brass Harbor Beacon Lantern + Warm Emissive Halo (ZERO dynamic PointLight stutters!)
       addMesh(new THREE.CylinderGeometry(0.04, 0.05, 1.35, 6), woodMat, 0.72, deckY + 0.72, -0.58);
-      addMesh(
-        new THREE.SphereGeometry(0.12, 10, 8),
-        new THREE.MeshBasicMaterial({ color: '#ffdf75' }),
-        0.72,
-        deckY + 1.44,
-        -0.58,
-        false,
-      );
+      const beaconMat = this.getBasicMat('harbor_beacon', () => new THREE.MeshBasicMaterial({ color: '#ffdf75' }));
+      addMesh(new THREE.SphereGeometry(0.12, 10, 8), beaconMat, 0.72, deckY + 1.44, -0.58, false);
       if (b.built) {
-        const lanLight = new THREE.PointLight('#ffcc55', 1.9, 6.8, 1.5);
-        lanLight.position.set(0.72, deckY + 1.45, -0.58);
-        monumentGroup.add(lanLight);
-        torchLights.push(lanLight);
+        addGlowHalo(0.72, deckY + 1.45, -0.58, '#ffcc55', 0.36);
       }
       addBanner(-0.22, deckY + 1.55, -0.22, 0.95);
     } else if (b.type === 'baoli') {
@@ -683,13 +889,15 @@ export class Buildings3DManager {
       addMesh(new THREE.BoxGeometry(0.16, 0.22, S * 0.74), corniceStoneMat, stepB, 0.28, 0);
       addMesh(new THREE.BoxGeometry(0.16, 0.22, S * 0.74), corniceStoneMat, -stepB, 0.28, 0);
       // Deep glistening normal-mapped emerald-sapphire stepwell water!
-      const poolMat = new THREE.MeshStandardMaterial({
-        color: '#126e82',
-        normalMap: this.pbr.waterNormalMap,
-        normalScale: new THREE.Vector2(0.42, 0.42),
-        roughness: 0.14,
-        metalness: 0.18,
-      });
+      const poolMat = this.getMat('baoli_pool', () =>
+        new THREE.MeshStandardMaterial({
+          color: '#126e82',
+          normalMap: this.pbr.waterNormalMap,
+          normalScale: new THREE.Vector2(0.42, 0.42),
+          roughness: 0.14,
+          metalness: 0.18,
+        }),
+      );
       addMesh(new THREE.BoxGeometry(S * 0.58, 0.12, S * 0.58), poolMat, 0, 0.24, 0, false);
       // Center carved lotus water pavilion pillar + 4 corner sandstone chhatri finials
       addMesh(new THREE.CylinderGeometry(0.13, 0.20, 0.42, 10), wallMat, 0, 0.40, 0);
@@ -752,19 +960,10 @@ export class Buildings3DManager {
       // Tall brick blast-furnace chimney stack!
       addMesh(new THREE.CylinderGeometry(0.18, 0.26, 2.35, 8), wallMat, -S * 0.3, 1.42, -S * 0.24);
       // Glowing molten Wootz forge hearth!
-      addMesh(
-        new THREE.BoxGeometry(0.48, 0.42, 0.14),
-        new THREE.MeshBasicMaterial({ color: '#ff8a24' }),
-        0.15,
-        0.52,
-        S * 0.38,
-        false,
-      );
+      const hearthMat = this.getBasicMat('forge_hearth', () => new THREE.MeshBasicMaterial({ color: '#ff8a24' }));
+      addMesh(new THREE.BoxGeometry(0.48, 0.42, 0.14), hearthMat, 0.15, 0.52, S * 0.38, false);
       if (b.built) {
-        const forgeLight = new THREE.PointLight('#ff7c24', 1.8, 5.2, 1.6);
-        forgeLight.position.set(0.15, 0.65, S * 0.5);
-        monumentGroup.add(forgeLight);
-        torchLights.push(forgeLight);
+        addGlowHalo(0.15, 0.56, S * 0.48, '#ff7c24', 0.34);
       }
       if (b.type === 'topkhana') {
         // Bronze cannon barrel displayed outside foundry
@@ -784,7 +983,8 @@ export class Buildings3DManager {
       stallCols.forEach((sc, idx) => {
         const sx = -0.58 + idx * 0.58;
         const sz = 0.62;
-        addMesh(new THREE.BoxGeometry(0.46, 0.08, 0.42), new THREE.MeshStandardMaterial({ color: sc, roughness: 0.72 }), sx, 0.74, sz);
+        const stMat = this.getMat(`bazaar_stall_${sc}`, () => new THREE.MeshStandardMaterial({ color: sc, roughness: 0.72 }));
+        addMesh(new THREE.BoxGeometry(0.46, 0.08, 0.42), stMat, sx, 0.74, sz);
         addMesh(new THREE.CylinderGeometry(0.025, 0.025, 0.6, 5), woodMat, sx - 0.18, 0.44, sz + 0.15);
         addMesh(new THREE.CylinderGeometry(0.025, 0.025, 0.6, 5), woodMat, sx + 0.18, 0.44, sz + 0.15);
       });
@@ -1047,13 +1247,15 @@ export class Buildings3DManager {
         // 1. MUGHAL WONDER: THE TAJ MAHAL (Agra, 1648 CE) — White Makrana Marble Mausoleum, 4 Minarets & Charbagh Pool!
         addMesh(new THREE.BoxGeometry(S * 0.94, 0.24, S * 0.94), marbleMat, 0, 0.58, 0);
         // Reflective turquoise Charbagh reflecting pool in front courtyard!
-        const poolMat = new THREE.MeshStandardMaterial({
-          color: '#1b8ea8',
-          normalMap: this.pbr.waterNormalMap,
-          normalScale: new THREE.Vector2(0.3, 0.3),
-          roughness: 0.12,
-          metalness: 0.22,
-        });
+        const poolMat = this.getMat('taj_pool', () =>
+          new THREE.MeshStandardMaterial({
+            color: '#1b8ea8',
+            normalMap: this.pbr.waterNormalMap,
+            normalScale: new THREE.Vector2(0.3, 0.3),
+            roughness: 0.12,
+            metalness: 0.22,
+          }),
+        );
         addMesh(new THREE.BoxGeometry(0.58, 0.08, 1.25), poolMat, 0, 0.72, 1.25, false);
         // Main chamfered marble mausoleum body + tall recessed Iwan arches on all 4 facades
         addMesh(new THREE.BoxGeometry(1.96, 1.65, 1.96), marbleMat, 0, 1.52, -0.18);
@@ -1312,6 +1514,41 @@ export class Buildings3DManager {
       scaffoldGroup.add(hoistBlock);
 
       root.add(scaffoldGroup);
+      mergeStaticMeshesByMaterial(scaffoldGroup, new Set<THREE.Object3D>([hoistBlock]));
+    }
+
+    // Merge all static architectural sub-meshes!
+    // Built monuments merge by PBR texture trio (collapses 12 materials -> 2-4 draw calls with exact color/PBR!)
+    // Unfinished buildings merge by material preserving their per-instance hardware clipPlane!
+    const animatedSet = new Set<THREE.Object3D>();
+    for (let i = 0; i < glowHalos.length; i++) animatedSet.add(glowHalos[i]);
+    if (b.built) {
+      mergeArchitecturalMeshesByTexture(monumentGroup, this.mergedPbrMats, animatedSet);
+      mergeStaticMeshesByMaterial(monumentGroup, animatedSet);
+    } else {
+      mergeStaticMeshesByMaterial(monumentGroup, animatedSet);
+    }
+
+    // Cache merged monument as a shared GPU template for instant O(1) reuse across identical built buildings!
+    if (b.built) {
+      monumentGroup.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && !this.sharedGeomSet.has(obj.geometry)) {
+          this.templateGeomSet.add(obj.geometry);
+        }
+      });
+      this.builtTemplates.set(key, {
+        monumentTemplate: monumentGroup.clone(true),
+        bannerOffsets,
+        maxHeight,
+      });
+      root.updateMatrixWorld(true);
+      root.matrixAutoUpdate = false;
+      monumentGroup.matrixAutoUpdate = false;
+      monumentGroup.traverse((obj) => {
+        if (!obj.userData.isGlowHalo) {
+          obj.matrixAutoUpdate = false;
+        }
+      });
     }
 
     return {
@@ -1321,21 +1558,88 @@ export class Buildings3DManager {
       monumentGroup,
       scaffoldGroup,
       clipPlane,
-      banners,
+      bannerOffsets,
+      teamColor,
       hoistBlock,
-      torchLights,
+      glowHalos,
       baseY,
       maxHeight,
       wasBuilt: b.built,
     };
   }
 
+  /** Consolidates ALL built static monuments on the map by material into ~6 shared GPU draw calls! */
+  private rebuildStaticBuiltBatch(): void {
+    while (this.staticBuiltBatch.children.length > 0) {
+      const m = this.staticBuiltBatch.children[0] as THREE.Mesh;
+      this.staticBuiltBatch.remove(m);
+      m.geometry.dispose();
+    }
+
+    const buckets = new Map<
+      string,
+      { mat: THREE.Material; castShadow: boolean; receiveShadow: boolean; geoms: THREE.BufferGeometry[] }
+    >();
+    const matIds = new Map<THREE.Material, number>();
+    let nextMatId = 1;
+
+    for (const inst of this.instances.values()) {
+      if (!inst.wasBuilt) continue;
+      inst.root.updateMatrixWorld(true);
+      inst.monumentGroup.traverse((obj) => {
+        if (
+          !(obj instanceof THREE.Mesh) ||
+          obj instanceof THREE.InstancedMesh ||
+          Array.isArray(obj.material) ||
+          obj.userData.isGlowHalo
+        ) {
+          return;
+        }
+        const mat = obj.material as THREE.Material;
+        let mid = matIds.get(mat);
+        if (!mid) {
+          mid = nextMatId++;
+          matIds.set(mat, mid);
+        }
+        const bKey = `${mid}|${obj.castShadow ? 1 : 0}|${obj.receiveShadow ? 1 : 0}`;
+        let bucket = buckets.get(bKey);
+        if (!bucket) {
+          bucket = {
+            mat,
+            castShadow: obj.castShadow,
+            receiveShadow: obj.receiveShadow,
+            geoms: [],
+          };
+          buckets.set(bKey, bucket);
+        }
+        const g = obj.geometry.index ? obj.geometry.toNonIndexed() : obj.geometry.clone();
+        g.applyMatrix4(obj.matrixWorld);
+        bucket.geoms.push(g);
+      });
+    }
+
+    for (const bucket of buckets.values()) {
+      if (bucket.geoms.length === 0) continue;
+      const merged = bucket.geoms.length === 1 ? bucket.geoms[0] : mergeGeometries(bucket.geoms, false);
+      if (bucket.geoms.length > 1) {
+        for (const g of bucket.geoms) g.dispose();
+      }
+      if (!merged) continue;
+      merged.computeBoundingSphere();
+      const mesh = new THREE.Mesh(merged, bucket.mat);
+      mesh.castShadow = bucket.castShadow;
+      mesh.receiveShadow = bucket.receiveShadow;
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
+      this.staticBuiltBatch.add(mesh);
+    }
+  }
+
   private removeInstance(inst: BuildingInstance3D): void {
     this.group.remove(inst.root);
     inst.root.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
-        // Dispose non-shared geometries cleanly
-        if (!Array.from(this.sharedGeoms.values()).includes(obj.geometry)) {
+        if (!this.sharedGeomSet.has(obj.geometry) && !this.templateGeomSet.has(obj.geometry)) {
           obj.geometry.dispose();
         }
       }
@@ -1343,11 +1647,31 @@ export class Buildings3DManager {
   }
 
   dispose(): void {
+    while (this.staticBuiltBatch.children.length > 0) {
+      const m = this.staticBuiltBatch.children[0] as THREE.Mesh;
+      this.staticBuiltBatch.remove(m);
+      m.geometry.dispose();
+    }
     for (const inst of this.instances.values()) this.removeInstance(inst);
     this.instances.clear();
+    for (const g of this.templateGeomSet) g.dispose();
+    this.templateGeomSet.clear();
+    this.builtTemplates.clear();
     for (const m of this.sharedMaterials.values()) m.dispose();
     this.sharedMaterials.clear();
+    for (const m of this.mergedPbrMats.values()) m.dispose();
+    this.mergedPbrMats.clear();
+    for (const m of this.sharedBasicMats.values()) m.dispose();
+    this.sharedBasicMats.clear();
+    if (this.bannerPool) {
+      this.group.remove(this.bannerPool);
+      this.bannerPool.dispose();
+      this.bannerPool = null;
+    }
+    this.bannerGeom.dispose();
+    this.bannerMat.dispose();
     for (const g of this.sharedGeoms.values()) g.dispose();
     this.sharedGeoms.clear();
+    this.sharedGeomSet.clear();
   }
 }

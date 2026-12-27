@@ -1,19 +1,42 @@
 import * as THREE from 'three';
 import { UNITS, type PlayerState, type UnitState } from '@samrajya/shared';
 import { WATER_Y } from './camera3d';
+import {
+  InstancedBoneAtlas,
+  bakeHierarchyToSkinnedTemplate,
+  createInstancedSkinnedDepthMaterial,
+  createInstancedSkinnedPbrMaterial,
+  createInstancedSkinnedTexturedMaterial,
+  instantiateAtlasBones,
+  type SkinnedRigTemplate,
+} from './meshMerge3d';
 import type { PbrTextureLibrary } from './pbrTextures';
 import type { Terrain3D } from './terrain3d';
 import { UnitMeshLibrary } from './unitMeshes3d';
+
+const TOOL_HIDDEN_SCALE = 0.0001;
+const _instWorldMat = new THREE.Matrix4();
+const _ringDummy = new THREE.Object3D();
+const _ringCol = new THREE.Color();
+
+interface UnitBatchPool {
+  key: string;
+  template: SkinnedRigTemplate;
+  meshes: THREE.InstancedMesh[];
+  rowAttrs: THREE.InstancedBufferAttribute[];
+  capacity: number;
+  matricesBuf: Float32Array;
+  rowsBuf: Float32Array;
+  count: number;
+}
 
 export interface UnitRig3D {
   id: number;
   key: string;
   root: THREE.Group;
   bodyGroup: THREE.Group;
-  upperTorso?: THREE.Group;
-  ringMesh: THREE.Mesh;
-  auraMesh: THREE.Mesh;
-  // 2-segment articulated limbs!
+  upperTorso?: THREE.Object3D;
+  // 2-segment articulated limbs (lightweight off-scene bone nodes driving GPU Bone-Atlas InstancedMesh!)
   legFL?: THREE.Object3D;
   kneeFL?: THREE.Object3D;
   legFR?: THREE.Object3D;
@@ -36,10 +59,12 @@ export interface UnitRig3D {
   cape?: THREE.Object3D;
   wheels?: THREE.Object3D[];
   barrel?: THREE.Object3D;
+  barrelBaseZ: number;
   sail?: THREE.Object3D;
+  sailBaseScaleZ: number;
   oarsL?: THREE.Object3D[];
   oarsR?: THREE.Object3D[];
-  // 7 Swap-Instant Bespoke Kisan Villager Tool Meshes (including Shore Fishing Spear!)
+  // 7 Swap-Instant Bespoke Kisan Villager Tool Bones (including Shore Fishing Spear!)
   tools?: {
     axe: THREE.Object3D;
     pick: THREE.Object3D;
@@ -49,7 +74,7 @@ export interface UnitRig3D {
     basket: THREE.Object3D;
     spear: THREE.Object3D;
   };
-  // Smooth interpolated state
+  // Smooth interpolated state + cached variant tags (ZERO per-frame string allocation!)
   x: number;
   z: number;
   displayYaw: number;
@@ -57,6 +82,15 @@ export interface UnitRig3D {
   lastDustAt: number;
   lastSparkAt: number;
   lastSlashAt: number;
+  lastType: string;
+  lastTeamColor: string;
+  lastTier: number;
+  lastCarry: string;
+  lastOwned: boolean;
+  lastToolMask: number;
+  atlasRow: number;
+  bonesDirty: boolean;
+  writeAtlasRow: (atlas: InstancedBoneAtlas, row: number) => void;
 }
 
 /**
@@ -74,15 +108,70 @@ export class Units3DManager {
   readonly group = new THREE.Group();
   readonly rigs = new Map<number, UnitRig3D>();
   private readonly meshes = new UnitMeshLibrary();
+  private readonly libGeomSet = new Set<THREE.BufferGeometry>();
   private mats = new Map<string, THREE.MeshStandardMaterial>();
+  private instTexMats = new Map<THREE.Material, THREE.MeshStandardMaterial>();
+  private rigTemplates = new Map<string, SkinnedRigTemplate>();
+  private batches = new Map<string, UnitBatchPool>();
+  private readonly boneAtlas = new InstancedBoneAtlas();
+  private readonly skinnedPbrMat: THREE.MeshStandardMaterial;
+  private readonly skinnedDepthMat: THREE.MeshDepthMaterial;
+
+  // Batched GPU InstancedMesh rings & ability auras (0 draw calls when idle, 1-2 draw calls for 100 selected units!)
   private ringGeom: THREE.RingGeometry;
   private auraGeom: THREE.RingGeometry;
+  private ringMat: THREE.MeshBasicMaterial;
+  private auraMat: THREE.MeshBasicMaterial;
+  private ringPool: THREE.InstancedMesh;
+  private auraPool: THREE.InstancedMesh;
+
+  // Reusable per-frame scratch buffers (zero GC allocations!)
+  private aliveIds = new Set<number>();
+  private playerTierCache = new Map<number, 0 | 1 | 2>();
+  private readonly frustum = new THREE.Frustum();
+  private readonly projScreenMat = new THREE.Matrix4();
+  private readonly cullSphere = new THREE.Sphere();
+  private syncFrame = 0;
 
   constructor(private readonly pbr: PbrTextureLibrary) {
-    this.ringGeom = new THREE.RingGeometry(0.76, 1.0, 32);
+    for (const val of Object.values(this.meshes)) {
+      if (val instanceof THREE.BufferGeometry) this.libGeomSet.add(val);
+    }
+    this.skinnedPbrMat = createInstancedSkinnedPbrMaterial(this.boneAtlas, this.pbr.brocadeNormal);
+    this.skinnedDepthMat = createInstancedSkinnedDepthMaterial(this.boneAtlas);
+    this.ringGeom = new THREE.RingGeometry(0.76, 1.0, 24);
     this.ringGeom.rotateX(-Math.PI * 0.5);
-    this.auraGeom = new THREE.RingGeometry(1.12, 1.32, 32);
+    this.auraGeom = new THREE.RingGeometry(1.12, 1.32, 24);
     this.auraGeom.rotateX(-Math.PI * 0.5);
+
+    this.ringMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.auraMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+
+    this.ringPool = new THREE.InstancedMesh(this.ringGeom, this.ringMat, 256);
+    this.ringPool.visible = false;
+    this.ringPool.frustumCulled = false;
+    this.ringPool.matrixAutoUpdate = false;
+    this.ringPool.updateMatrix();
+    this.group.add(this.ringPool);
+
+    this.auraPool = new THREE.InstancedMesh(this.auraGeom, this.auraMat, 256);
+    this.auraPool.visible = false;
+    this.auraPool.frustumCulled = false;
+    this.auraPool.matrixAutoUpdate = false;
+    this.auraPool.updateMatrix();
+    this.group.add(this.auraPool);
   }
 
   private getMat(key: string, params: THREE.MeshStandardMaterialParameters): THREE.MeshStandardMaterial {
@@ -107,58 +196,109 @@ export class Units3DManager {
     onStepDust: (u: UnitState, x: number, z: number, dirX: number, dirZ: number) => void,
     onGatherSpark: (u: UnitState, x: number, z: number) => void,
     onSlashArc?: (u: UnitState, x: number, y: number, z: number, yaw: number, comboIdx: number) => void,
+    camera?: THREE.PerspectiveCamera,
   ): void {
-    const alive = new Set<number>();
+    const alive = this.aliveIds;
+    alive.clear();
     const lerpF = Math.min(1, dtSec * 16);
+    this.syncFrame++;
 
-    for (const u of units) {
+    let useFrustum = false;
+    if (camera) {
+      this.projScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this.frustum.setFromProjectionMatrix(this.projScreenMat);
+      useFrustum = true;
+    }
+
+    // Precompute armor/weapon tier ONCE per player per frame (eliminates 4x Array.includes per unit!)
+    const tierCache = this.playerTierCache;
+    tierCache.clear();
+    for (const [pid, owner] of playersById) {
+      const t: 0 | 1 | 2 =
+        owner.era >= 4 || owner.techs.includes('wootz_steel_2') || owner.techs.includes('lamellar_armor_2')
+          ? 2
+          : owner.era >= 3 || owner.techs.includes('wootz_steel_1') || owner.techs.includes('lamellar_armor_1')
+            ? 1
+            : 0;
+      tierCache.set(pid, t);
+    }
+
+    let boneChanged = false;
+    const setRotX = (o: THREE.Object3D | undefined, v: number) => {
+      if (o && Math.abs(o.rotation.x - v) > 1e-4) {
+        o.rotation.x = v;
+        boneChanged = true;
+      }
+    };
+    const setRotXYZ = (o: THREE.Object3D | undefined, x: number, y: number, z: number) => {
+      if (
+        o &&
+        (Math.abs(o.rotation.x - x) > 1e-4 || Math.abs(o.rotation.y - y) > 1e-4 || Math.abs(o.rotation.z - z) > 1e-4)
+      ) {
+        o.rotation.set(x, y, z);
+        boneChanged = true;
+      }
+    };
+
+    // Reset per-template instance packing counters (ZERO allocations!)
+    for (const batch of this.batches.values()) {
+      batch.count = 0;
+    }
+    let ringCount = 0;
+    let auraCount = 0;
+
+    for (let ui = 0; ui < units.length; ui++) {
+      const u = units[ui];
       alive.add(u.id);
       const def = UNITS[u.type];
       const owner = playersById.get(u.ownerId);
       const teamColor = u.ownerId === 0 ? '#dcd4be' : (owner?.color ?? '#e07a16');
-      const upgradeTier: 0 | 1 | 2 = !owner
-        ? 0
-        : owner.techs.includes('wootz_steel_2') || owner.techs.includes('lamellar_armor_2') || owner.era >= 4
-          ? 2
-          : owner.techs.includes('wootz_steel_1') || owner.techs.includes('lamellar_armor_1') || owner.era >= 3
-            ? 1
-            : 0;
+      const upgradeTier: 0 | 1 | 2 = owner ? (tierCache.get(u.ownerId) ?? 0) : 0;
       const carryTag =
         u.carryingRelicId !== undefined
           ? 'relic'
           : def.canGather && u.carryAmount > 0.5 && u.carryType
             ? u.carryType
             : '';
+      const ownedFlag = u.ownerId > 0;
 
-      const key = `${u.type}|${teamColor}|t${upgradeTier}|c${carryTag}|g${u.gender === 'female' ? 'f' : 'm'}|o${u.ownerId > 0 ? 1 : 0}`;
       let rig = this.rigs.get(u.id);
-
-      if (!rig || rig.key !== key) {
+      if (
+        !rig ||
+        rig.lastType !== u.type ||
+        rig.lastTeamColor !== teamColor ||
+        rig.lastTier !== upgradeTier ||
+        rig.lastCarry !== carryTag ||
+        rig.lastOwned !== ownedFlag
+      ) {
+        const coatTag = def.branch === 'ashvarohi' ? `h${u.id & 3}` : '';
+        const key = `${u.type}|${teamColor}|t${upgradeTier}|c${carryTag}|g${u.gender === 'female' ? 'f' : 'm'}|o${ownedFlag ? 1 : 0}${coatTag}`;
         const prevX = rig?.x ?? u.x;
         const prevZ = rig?.z ?? u.y;
         const prevYaw = rig?.displayYaw ?? Math.atan2(Math.cos(u.facing), Math.sin(u.facing));
         const prevWalk = rig?.walkCycle ?? u.id * 1.1;
-        if (rig) this.group.remove(rig.root);
-        rig = this.buildRig(u, teamColor, upgradeTier, carryTag, key, prevX, prevZ, prevYaw, prevWalk);
+        if (rig) this.boneAtlas.freeRow(rig.atlasRow);
+        rig = this.instantiateRig(u, teamColor, upgradeTier, carryTag, key, prevX, prevZ, prevYaw, prevWalk);
         this.rigs.set(u.id, rig);
-        this.group.add(rig.root);
       }
 
       // Smooth 60 FPS position & shortest-arc yaw interpolation!
       let frameMoved = 0;
       let moveDx = 0;
       let moveDz = 0;
-      if (Math.hypot(u.x - rig.x, u.y - rig.z) > 4.5) {
+      const dux = u.x - rig.x;
+      const duz = u.y - rig.z;
+      if (dux * dux + duz * duz > 20.25) {
         rig.x = u.x;
         rig.z = u.y;
       } else {
         const px = rig.x;
         const pz = rig.z;
-        rig.x += (u.x - rig.x) * lerpF;
-        rig.z += (u.y - rig.z) * lerpF;
+        rig.x += dux * lerpF;
+        rig.z += duz * lerpF;
         moveDx = rig.x - px;
         moveDz = rig.z - pz;
-        const moved = Math.hypot(moveDx, moveDz);
+        const moved = Math.sqrt(moveDx * moveDx + moveDz * moveDz);
         frameMoved = moved;
         const cadence =
           def.branch === 'gajabala'
@@ -171,27 +311,39 @@ export class Units3DManager {
                   ? 4.9
                   : 6.4;
         rig.walkCycle += moved * cadence;
+      }
 
-        if (moved > 0.014) {
-          const dustInterval =
-            def.domain === 'water'
-              ? 0.24
-              : def.branch === 'gajabala'
-                ? 0.28
-                : def.branch === 'ashvarohi' || u.type === 'zamburak'
-                  ? 0.19
-                  : 0.42;
-          if (
-            (def.domain === 'water' ||
-              def.branch === 'ashvarohi' ||
-              def.branch === 'gajabala' ||
-              u.type === 'zamburak' ||
-              (moved > 0.032 && !def.isHerdable)) &&
-            animTime - rig.lastDustAt > dustInterval
-          ) {
-            rig.lastDustAt = animTime;
-            onStepDust(u, rig.x, rig.z, Math.cos(u.facing), Math.sin(u.facing));
-          }
+      const isWater = def.domain === 'water';
+      const groundY = isWater ? WATER_Y : Math.max(WATER_Y - 0.16, terrain3d.sampleHeight(rig.x, rig.z));
+
+      // World-space frustum culling: off-screen units skip all 60 FPS limb trig, VFX & GPU instancing!
+      if (useFrustum) {
+        this.cullSphere.center.set(rig.x, groundY + 0.85, rig.z);
+        this.cullSphere.radius = def.branch === 'gajabala' || isWater ? 3.8 : 2.8;
+        if (!this.frustum.intersectsSphere(this.cullSphere)) {
+          continue;
+        }
+      }
+
+      if (frameMoved > 0.014) {
+        const dustInterval =
+          isWater
+            ? 0.24
+            : def.branch === 'gajabala'
+              ? 0.28
+              : def.branch === 'ashvarohi' || u.type === 'zamburak'
+                ? 0.19
+                : 0.42;
+        if (
+          (isWater ||
+            def.branch === 'ashvarohi' ||
+            def.branch === 'gajabala' ||
+            u.type === 'zamburak' ||
+            (frameMoved > 0.032 && !def.isHerdable)) &&
+          animTime - rig.lastDustAt > dustInterval
+        ) {
+          rig.lastDustAt = animTime;
+          onStepDust(u, rig.x, rig.z, Math.cos(u.facing), Math.sin(u.facing));
         }
       }
 
@@ -205,13 +357,10 @@ export class Units3DManager {
       const diff = ((targetYaw - rig.displayYaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
       rig.displayYaw += diff * Math.min(1, dtSec * 14);
 
-      const isWater = def.domain === 'water';
-      const groundY = isWater ? WATER_Y : Math.max(WATER_Y - 0.16, terrain3d.sampleHeight(rig.x, rig.z));
-      rig.root.position.set(rig.x, groundY, rig.z);
-      rig.bodyGroup.rotation.y = rig.displayYaw;
+      boneChanged = false;
 
       // === BESPOKE 60 FPS PROCEDURAL SKELETAL ANIMATION ===
-      const spd = Math.hypot(u.vx, u.vy);
+      const spd = Math.sqrt(u.vx * u.vx + u.vy * u.vy);
       const isMoving = spd > 0.12 || u.animState === 'move' || frameSpeed > 0.28;
       const isWorking = u.animState === 'gather' || u.animState === 'build';
       const attackAge = u.lastAttackTime !== undefined ? simTime - u.lastAttackTime : 99;
@@ -220,6 +369,10 @@ export class Units3DManager {
       const comboIdx = (Math.floor((u.lastAttackTime ?? 0) * 1.9) + u.id) % 3;
       const hitAge = u.lastHitTime !== undefined ? simTime - u.lastHitTime : 99;
       const hitFlinch = hitAge >= 0 && hitAge < 0.18 ? Math.sin((hitAge / 0.18) * Math.PI) : 0;
+
+      // Idle units update subtle ambient breathing at 15 Hz -> skips 75% of idle bone & GPU boneTexture uploads!
+      const isActivePose = isMoving || isWorking || isAttacking || hitFlinch > 0 || isWater;
+      const runPoseThisFrame = isActivePose || ((this.syncFrame + u.id) & 3) === 0;
 
       // Spawn gleaming 3D steel sword-arc slash mesh once per melee strike!
       if (
@@ -245,13 +398,16 @@ export class Units3DManager {
       }
 
       const ph = rig.walkCycle;
-      if (isWater) {
+      if (!runPoseThisFrame) {
+        // Stationary idle unit between ambient breathing ticks -> skip bone trig & keep GPU boneTexture cached!
+      } else if (isWater) {
+        boneChanged = true;
         // Real Ocean Wave Pitch/Roll + Animated Rowing Oars on War Galleys!
         rig.bodyGroup.position.set(0, Math.sin(animTime * 2.5 + u.id) * 0.038, 0);
         rig.bodyGroup.rotation.z = Math.sin(animTime * 2.0 + u.id * 1.7) * 0.055;
         rig.bodyGroup.rotation.x = Math.cos(animTime * 1.85 + u.id) * 0.04;
         if (rig.sail) {
-          rig.sail.scale.z = 1 + Math.sin(animTime * 3.6 + u.id) * 0.1;
+          rig.sail.scale.z = rig.sailBaseScaleZ * (1 + Math.sin(animTime * 3.6 + u.id) * 0.1);
         }
         if (rig.oarsL && rig.oarsR) {
           const oarT = animTime * (isMoving ? 5.8 : 1.4) + u.id;
@@ -266,6 +422,7 @@ export class Units3DManager {
           }
         }
       } else if (def.branch === 'gajabala') {
+        boneChanged = true;
         // Monumental Asian War Elephant: 2-Segment Bending Pillar Legs, Flapping Ears, Multi-Move Trunk/Tusk/Stomp!
         const sw = isMoving ? Math.sin(ph) * 0.36 : 0;
         if (rig.legFL) rig.legFL.rotation.x = sw;
@@ -328,6 +485,7 @@ export class Units3DManager {
         rig.bodyGroup.rotation.x = pitchX;
         rig.bodyGroup.position.set(0, liftY, 0);
       } else if (def.branch === 'ashvarohi' || u.type === 'zamburak' || u.type === 'sheep' || u.type === 'deer') {
+        boneChanged = true;
         // 4-Beat Rotary Horse Gallop with 2-Segment Bending Knees/Hocks + Multi-Move Mounted Combat!
         const isSheep = u.type === 'sheep';
         const amp = isSheep ? 0.38 : 0.66;
@@ -348,16 +506,16 @@ export class Units3DManager {
           rig.bodyGroup.position.set(0, Math.max(0, Math.sin(ph * 2)) * (isSheep ? 0.035 : 0.11), 0);
           rig.bodyGroup.rotation.x = Math.cos(ph) * (isSheep ? 0.035 : 0.09);
         } else {
-          if (rig.legFL) rig.legFL.rotation.x = 0;
-          if (rig.kneeFL) rig.kneeFL.rotation.x = 0;
-          if (rig.legFR) rig.legFR.rotation.x = 0;
-          if (rig.kneeFR) rig.kneeFR.rotation.x = 0;
-          if (rig.legBL) rig.legBL.rotation.x = 0;
-          if (rig.kneeBL) rig.kneeBL.rotation.x = 0;
-          if (rig.legBR) rig.legBR.rotation.x = 0;
-          if (rig.kneeBR) rig.kneeBR.rotation.x = 0;
+          setRotX(rig.legFL, 0);
+          setRotX(rig.kneeFL, 0);
+          setRotX(rig.legFR, 0);
+          setRotX(rig.kneeFR, 0);
+          setRotX(rig.legBL, 0);
+          setRotX(rig.kneeBL, 0);
+          setRotX(rig.legBR, 0);
+          setRotX(rig.kneeBR, 0);
           rig.bodyGroup.position.set(0, 0, 0);
-          rig.bodyGroup.rotation.x = 0;
+          setRotX(rig.bodyGroup, 0);
         }
 
         if (rig.tail) {
@@ -413,39 +571,54 @@ export class Units3DManager {
               if (rig.elbowR) rig.elbowR.rotation.x = -0.35;
             }
           } else {
-            rig.upperTorso.rotation.set(isMoving ? 0.14 - hitFlinch * 0.2 : -hitFlinch * 0.22, 0, 0);
-            rig.armR.rotation.set(isMoving ? -0.42 : -0.18, 0, 0);
-            if (rig.elbowR) rig.elbowR.rotation.x = -0.32;
-            if (rig.armL) rig.armL.rotation.set(isMoving ? -0.52 : -0.28, 0, 0);
+            setRotXYZ(rig.upperTorso, isMoving ? 0.14 - hitFlinch * 0.2 : -hitFlinch * 0.22, 0, 0);
+            setRotXYZ(rig.armR, isMoving ? -0.42 : -0.18, 0, 0);
+            setRotX(rig.elbowR, -0.32);
+            setRotXYZ(rig.armL, isMoving ? -0.52 : -0.28, 0, 0);
           }
         }
       } else if (def.branch === 'yantra') {
+        if (isMoving || isAttacking) boneChanged = true;
         if (rig.wheels) {
           for (const wh of rig.wheels) wh.rotation.x = ph * 0.85;
         }
         if (rig.barrel) {
-          rig.barrel.position.z = isAttacking ? -Math.sin(atkT * Math.PI) * 0.18 : 0;
+          rig.barrel.position.z = rig.barrelBaseZ - (isAttacking ? Math.sin(atkT * Math.PI) * 0.18 : 0);
         }
       } else {
         // === SCULPTED HUMANOID ANIMATION: 2-SEGMENT KNEES/ELBOWS + 6 VILLAGER JOBS + 3-MOVE COMBAT COMBOS! ===
-        // 1. Update Kisan Bespoke Tool Visibility (ZERO rig rebuilds & ZERO floating mallet when idle!)
+        // 1. Update Kisan Bespoke Tool Bone Scales ONLY when tool state changes (ZERO redundant writes!)
         if (rig.tools) {
           const gk = u.gatherKind;
-          const isBuild = u.animState === 'build';
-          const showAxe = u.animState === 'gather' && gk === 'teak_forest';
-          const showPick = u.animState === 'gather' && (gk === 'gold_mine' || gk === 'stone_quarry');
-          const showHoe = u.animState === 'gather' && gk === 'farm';
-          const showBasket = u.animState === 'gather' && gk === 'orchard';
-          const showKnife = u.animState === 'gather' && gk === 'carcass';
-          const showSpear = u.animState === 'gather' && gk === 'shore_fish';
-          const showMallet = isBuild; // ONLY draw carpenter mallet while actually building/repairing!
-          rig.tools.axe.visible = showAxe;
-          rig.tools.pick.visible = showPick;
-          rig.tools.hoe.visible = showHoe;
-          rig.tools.basket.visible = showBasket;
-          rig.tools.knife.visible = showKnife;
-          rig.tools.spear.visible = showSpear;
-          rig.tools.mallet.visible = showMallet;
+          const mask =
+            u.animState === 'build'
+              ? 64
+              : u.animState === 'gather'
+                ? gk === 'teak_forest'
+                  ? 1
+                  : gk === 'gold_mine' || gk === 'stone_quarry'
+                    ? 2
+                    : gk === 'farm'
+                      ? 4
+                      : gk === 'orchard'
+                        ? 8
+                        : gk === 'carcass'
+                          ? 16
+                          : gk === 'shore_fish'
+                            ? 32
+                            : 0
+                : 0;
+          if (mask !== rig.lastToolMask) {
+            rig.lastToolMask = mask;
+            boneChanged = true;
+            rig.tools.axe.scale.setScalar((mask & 1) !== 0 ? 1 : TOOL_HIDDEN_SCALE);
+            rig.tools.pick.scale.setScalar((mask & 2) !== 0 ? 1 : TOOL_HIDDEN_SCALE);
+            rig.tools.hoe.scale.setScalar((mask & 4) !== 0 ? 1 : TOOL_HIDDEN_SCALE);
+            rig.tools.basket.scale.setScalar((mask & 8) !== 0 ? 1 : TOOL_HIDDEN_SCALE);
+            rig.tools.knife.scale.setScalar((mask & 16) !== 0 ? 1 : TOOL_HIDDEN_SCALE);
+            rig.tools.spear.scale.setScalar((mask & 32) !== 0 ? 1 : TOOL_HIDDEN_SCALE);
+            rig.tools.mallet.scale.setScalar((mask & 64) !== 0 ? 1 : TOOL_HIDDEN_SCALE);
+          }
         }
 
         // Default natural athletic humanoid stance (relaxed slight outward arm hang — ZERO stiff pawn arms!)
@@ -692,40 +865,90 @@ export class Units3DManager {
           }
         }
 
+        // bodyGroup transform lives in instanceMatrix (NOT the bone atlas -> ZERO bone-atlas rewrite!)
         rig.bodyGroup.position.set(0, bodyY, bodyZ);
-        rig.bodyGroup.rotation.x = bodyPitch;
-        if (rig.upperTorso) {
-          rig.upperTorso.rotation.set(torsoX, torsoY, torsoZ);
+        if (Math.abs(rig.bodyGroup.rotation.x - bodyPitch) > 1e-4) {
+          rig.bodyGroup.rotation.x = bodyPitch;
         }
-        if (rig.legFL) rig.legFL.rotation.x = legLX;
-        if (rig.kneeFL) rig.kneeFL.rotation.x = kneeLX;
-        if (rig.legFR) rig.legFR.rotation.x = legRX;
-        if (rig.kneeFR) rig.kneeFR.rotation.x = kneeRX;
-        if (rig.armR) rig.armR.rotation.set(armRX, armRY, armRZ);
-        if (rig.elbowR) rig.elbowR.rotation.x = elbRX;
-        if (rig.armL) rig.armL.rotation.set(armLX, armLY, armLZ);
-        if (rig.elbowL) rig.elbowL.rotation.x = elbLX;
+        setRotXYZ(rig.upperTorso, torsoX, torsoY, torsoZ);
+        setRotX(rig.legFL, legLX);
+        setRotX(rig.kneeFL, kneeLX);
+        setRotX(rig.legFR, legRX);
+        setRotX(rig.kneeFR, kneeRX);
+        setRotXYZ(rig.armR, armRX, armRY, armRZ);
+        setRotX(rig.elbowR, elbRX);
+        setRotXYZ(rig.armL, armLX, armLY, armLZ);
+        setRotX(rig.elbowL, elbLX);
         if (rig.cape) {
-          rig.cape.rotation.x = (isMoving ? 0.32 : 0.06) + Math.sin(animTime * 4.5 + u.id) * 0.08;
+          setRotX(rig.cape, (isMoving ? 0.32 : 0.06) + Math.sin(animTime * 4.5 + u.id) * 0.08);
         }
       }
 
-      // === SELECTION, HOVER, ATTACK TARGET & TACTICAL ABILITY GROUND RINGS ===
+      if (boneChanged || rig.bonesDirty) {
+        rig.bonesDirty = false;
+        rig.writeAtlasRow(this.boneAtlas, rig.atlasRow);
+      }
+
+      // Pack this visible unit directly into its template's typed Float32Array GPU batch!
+      const batch = this.batches.get(rig.key);
+      if (batch) {
+        const idx = batch.count;
+        if (idx >= batch.capacity) {
+          this.growBatchPool(batch, Math.max(idx + 16, Math.ceil(batch.capacity * 1.5)));
+        }
+        const bgPos = rig.bodyGroup.position;
+        const bgRot = rig.bodyGroup.rotation;
+        const dst = batch.matricesBuf;
+        const base = idx * 16;
+        if (bgRot.x === 0 && bgRot.z === 0) {
+          // Fast zero-alloc pure yaw + local offset matrix (skips 2x Euler->Quat->Compose + multiplyMatrices!)
+          const cy = Math.cos(rig.displayYaw);
+          const sy = Math.sin(rig.displayYaw);
+          dst[base] = cy; dst[base + 1] = 0; dst[base + 2] = -sy; dst[base + 3] = 0;
+          dst[base + 4] = 0; dst[base + 5] = 1; dst[base + 6] = 0; dst[base + 7] = 0;
+          dst[base + 8] = sy; dst[base + 9] = 0; dst[base + 10] = cy; dst[base + 11] = 0;
+          dst[base + 12] = rig.x + bgPos.x;
+          dst[base + 13] = groundY + bgPos.y;
+          dst[base + 14] = rig.z + bgPos.z;
+          dst[base + 15] = 1;
+        } else {
+          rig.root.position.set(rig.x, groundY, rig.z);
+          rig.bodyGroup.rotation.y = rig.displayYaw;
+          rig.root.updateMatrix();
+          rig.bodyGroup.updateMatrix();
+          _instWorldMat.multiplyMatrices(rig.root.matrix, rig.bodyGroup.matrix);
+          const e = _instWorldMat.elements;
+          for (let k = 0; k < 16; k++) dst[base + k] = e[k];
+        }
+        batch.rowsBuf[idx] = rig.atlasRow;
+        batch.count = idx + 1;
+      }
+
+      // === BATCHED SELECTION, HOVER, ATTACK TARGET & TACTICAL ABILITY GROUND RINGS ===
       const sel = selectedIds.has(u.id);
       const hov = hoveredId === u.id;
       const atkH = attackTargetIds.has(u.id);
-      rig.ringMesh.visible = sel || hov || atkH;
-      if (rig.ringMesh.visible) {
-        const rMat = rig.ringMesh.material as THREE.MeshBasicMaterial;
-        rMat.color.set(atkH ? '#ff4242' : sel ? '#ffe066' : '#fff5cf');
-        rMat.opacity = sel || atkH ? 0.92 : 0.56;
+      if ((sel || hov || atkH) && ringCount < 256) {
+        const sc = Math.max(0.38, def.radius * 1.48);
+        _ringDummy.position.set(rig.x, groundY + 0.04, rig.z);
+        _ringDummy.rotation.set(0, 0, 0);
+        _ringDummy.scale.set(sc, 1, sc);
+        _ringDummy.updateMatrix();
+        this.ringPool.setMatrixAt(ringCount, _ringDummy.matrix);
+        _ringCol.set(atkH ? '#ff4242' : sel ? '#ffe066' : '#fff5cf');
+        this.ringPool.setColorAt(ringCount, _ringCol);
+        ringCount++;
       }
 
-      const abOn = u.abilityActiveUntil > simTime;
-      rig.auraMesh.visible = abOn;
-      if (abOn) {
-        const aMat = rig.auraMesh.material as THREE.MeshBasicMaterial;
-        aMat.color.set(
+      if (u.abilityActiveUntil > simTime && auraCount < 256) {
+        const pulse = 0.92 + Math.sin(animTime * 9) * 0.1;
+        const sc = def.radius * 1.6 * pulse;
+        _ringDummy.position.set(rig.x, groundY + 0.05, rig.z);
+        _ringDummy.rotation.set(0, 0, 0);
+        _ringDummy.scale.set(sc, 1, sc);
+        _ringDummy.updateMatrix();
+        this.auraPool.setMatrixAt(auraCount, _ringDummy.matrix);
+        _ringCol.set(
           def.ability === 'stampede'
             ? '#ff7a28'
             : def.ability === 'tulughma'
@@ -734,17 +957,302 @@ export class Units3DManager {
                 ? '#ff3b2e'
                 : '#ffd54f',
         );
-        const pulse = 0.92 + Math.sin(animTime * 9) * 0.1;
-        rig.auraMesh.scale.setScalar(def.radius * 1.6 * pulse);
+        this.auraPool.setColorAt(auraCount, _ringCol);
+        auraCount++;
       }
     }
 
+    // Free bone-atlas slots for despawned/dead units
     for (const [id, rig] of this.rigs) {
       if (!alive.has(id)) {
-        this.group.remove(rig.root);
+        this.boneAtlas.freeRow(rig.atlasRow);
         this.rigs.delete(id);
       }
     }
+
+    // Upload ONE single shared bone-atlas texture if any visible unit animated this frame!
+    if (this.boneAtlas.dirty) {
+      this.boneAtlas.dirty = false;
+      this.boneAtlas.texture.needsUpdate = true;
+    }
+
+    // Upload per-template GPU InstancedMesh transforms & bone-row attributes via native TypedArray.set()!
+    for (const batch of this.batches.values()) {
+      const count = batch.count;
+      if (count === 0) {
+        for (let p = 0; p < batch.meshes.length; p++) batch.meshes[p].visible = false;
+        continue;
+      }
+      const mSrc = batch.matricesBuf.subarray(0, count * 16);
+      const rSrc = batch.rowsBuf.subarray(0, count);
+      for (let p = 0; p < batch.meshes.length; p++) {
+        const im = batch.meshes[p];
+        im.visible = true;
+        im.count = count;
+        (im.instanceMatrix.array as Float32Array).set(mSrc);
+        im.instanceMatrix.needsUpdate = true;
+
+        const rAttr = batch.rowAttrs[p];
+        (rAttr.array as Float32Array).set(rSrc);
+        rAttr.needsUpdate = true;
+      }
+    }
+
+    // Upload selection/hover rings & tactical ability auras (0 draw calls when empty!)
+    this.ringPool.visible = ringCount > 0;
+    if (ringCount > 0) {
+      this.ringPool.count = ringCount;
+      this.ringPool.instanceMatrix.needsUpdate = true;
+      if (this.ringPool.instanceColor) this.ringPool.instanceColor.needsUpdate = true;
+    }
+    this.auraPool.visible = auraCount > 0;
+    if (auraCount > 0) {
+      this.auraPool.count = auraCount;
+      this.auraPool.instanceMatrix.needsUpdate = true;
+      if (this.auraPool.instanceColor) this.auraPool.instanceColor.needsUpdate = true;
+    }
+  }
+
+  private ensureBatchPool(key: string, template: SkinnedRigTemplate): UnitBatchPool {
+    let batch = this.batches.get(key);
+    if (!batch) {
+      batch = {
+        key,
+        template,
+        meshes: [],
+        rowAttrs: [],
+        capacity: 0,
+        matricesBuf: new Float32Array(24 * 16),
+        rowsBuf: new Float32Array(24),
+        count: 0,
+      };
+      this.growBatchPool(batch, 24);
+      this.batches.set(key, batch);
+    }
+    return batch;
+  }
+
+  private growBatchPool(batch: UnitBatchPool, newCap: number): void {
+    const nextMats = new Float32Array(newCap * 16);
+    if (batch.count > 0) nextMats.set(batch.matricesBuf.subarray(0, batch.count * 16));
+    batch.matricesBuf = nextMats;
+    const nextRows = new Float32Array(newCap);
+    if (batch.count > 0) nextRows.set(batch.rowsBuf.subarray(0, batch.count));
+    batch.rowsBuf = nextRows;
+
+    for (let i = 0; i < batch.meshes.length; i++) {
+      this.group.remove(batch.meshes[i]);
+      batch.meshes[i].dispose();
+    }
+    batch.meshes = [];
+    batch.rowAttrs = [];
+    batch.capacity = newCap;
+
+    for (let i = 0; i < batch.template.parts.length; i++) {
+      const part = batch.template.parts[i];
+      const rowAttr = new THREE.InstancedBufferAttribute(new Float32Array(newCap), 1);
+      rowAttr.setUsage(THREE.DynamicDrawUsage);
+      part.geometry.setAttribute('aBoneRow', rowAttr);
+
+      let mat = part.material;
+      if (mat !== this.skinnedPbrMat && mat instanceof THREE.MeshStandardMaterial) {
+        let wrapped = this.instTexMats.get(mat);
+        if (!wrapped) {
+          wrapped = createInstancedSkinnedTexturedMaterial(mat, this.boneAtlas, `m${this.instTexMats.size}`);
+          this.instTexMats.set(mat, wrapped);
+        }
+        mat = wrapped;
+      }
+
+      const im = new THREE.InstancedMesh(part.geometry, mat, newCap);
+      im.castShadow = part.castShadow;
+      im.receiveShadow = part.receiveShadow;
+      im.customDepthMaterial = this.skinnedDepthMat;
+      im.frustumCulled = false; // Exact per-unit world frustum culling runs in sync()!
+      im.matrixAutoUpdate = false;
+      im.updateMatrix();
+      im.visible = false;
+      this.group.add(im);
+      batch.meshes.push(im);
+      batch.rowAttrs.push(rowAttr);
+    }
+  }
+
+  /**
+   * Instantiate a unit rig from the cached single-draw-call GPU SkinnedMesh template!
+   * Builds & bakes the procedural hierarchy ONLY ONCE per unique `key`, sharing all
+   * merged BufferGeometries & inverse bind matrices across every identical unit!
+   */
+  private instantiateRig(
+    u: UnitState,
+    teamColor: string,
+    upgradeTier: 0 | 1 | 2,
+    carryTag: string,
+    key: string,
+    x: number,
+    z: number,
+    displayYaw: number,
+    walkCycle: number,
+  ): UnitRig3D {
+    let tmpl = this.rigTemplates.get(key);
+    if (!tmpl) {
+      const proto = this.buildRig(u, teamColor, upgradeTier, carryTag, key, x, z, displayYaw, walkCycle);
+      const namedPivots = new Map<THREE.Object3D, string>();
+      const forceInclude = new Set<THREE.Object3D>();
+      const reg = (obj: THREE.Object3D | undefined, name: string, forced = false) => {
+        if (!obj) return;
+        namedPivots.set(obj, name);
+        if (forced) forceInclude.add(obj);
+      };
+      reg(proto.upperTorso, 'upperTorso');
+      reg(proto.legFL, 'legFL');
+      reg(proto.kneeFL, 'kneeFL');
+      reg(proto.legFR, 'legFR');
+      reg(proto.kneeFR, 'kneeFR');
+      reg(proto.legBL, 'legBL');
+      reg(proto.kneeBL, 'kneeBL');
+      reg(proto.legBR, 'legBR');
+      reg(proto.kneeBR, 'kneeBR');
+      reg(proto.armR, 'armR');
+      reg(proto.elbowR, 'elbowR');
+      reg(proto.armL, 'armL');
+      reg(proto.elbowL, 'elbowL');
+      reg(proto.neck, 'neck');
+      reg(proto.head, 'head');
+      reg(proto.tail, 'tail');
+      reg(proto.trunkUpper, 'trunkUpper');
+      reg(proto.trunkLower, 'trunkLower');
+      reg(proto.earL, 'earL');
+      reg(proto.earR, 'earR');
+      reg(proto.cape, 'cape');
+      reg(proto.barrel, 'barrel');
+      reg(proto.sail, 'sail');
+      if (proto.wheels) proto.wheels.forEach((w, idx) => reg(w, `wheel_${idx}`));
+      if (proto.oarsL) proto.oarsL.forEach((o, idx) => reg(o, `oarL_${idx}`));
+      if (proto.oarsR) proto.oarsR.forEach((o, idx) => reg(o, `oarR_${idx}`));
+      if (proto.tools) {
+        reg(proto.tools.axe, 'tool_axe', true);
+        reg(proto.tools.pick, 'tool_pick', true);
+        reg(proto.tools.hoe, 'tool_hoe', true);
+        reg(proto.tools.mallet, 'tool_mallet', true);
+        reg(proto.tools.knife, 'tool_knife', true);
+        reg(proto.tools.basket, 'tool_basket', true);
+        reg(proto.tools.spear, 'tool_spear', true);
+      }
+
+      const def = UNITS[u.type];
+      tmpl = bakeHierarchyToSkinnedTemplate(
+        proto.bodyGroup,
+        namedPivots,
+        this.skinnedPbrMat,
+        def.domain === 'water',
+        forceInclude,
+      );
+      this.rigTemplates.set(key, tmpl);
+
+      // Dispose temporary non-library procedural primitives from proto
+      proto.bodyGroup.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && !this.libGeomSet.has(obj.geometry)) {
+          obj.geometry.dispose();
+        }
+      });
+    }
+
+    this.ensureBatchPool(key, tmpl);
+    const root = new THREE.Group();
+    const bodyGroup = new THREE.Group();
+    root.add(bodyGroup);
+    const { boneByName, writeAtlasRow } = instantiateAtlasBones(tmpl);
+    const atlasRow = this.boneAtlas.allocRow();
+
+    const wheels: THREE.Object3D[] = [];
+    for (let i = 0; boneByName.has(`wheel_${i}`); i++) wheels.push(boneByName.get(`wheel_${i}`)!);
+    const oarsL: THREE.Object3D[] = [];
+    for (let i = 0; boneByName.has(`oarL_${i}`); i++) oarsL.push(boneByName.get(`oarL_${i}`)!);
+    const oarsR: THREE.Object3D[] = [];
+    for (let i = 0; boneByName.has(`oarR_${i}`); i++) oarsR.push(boneByName.get(`oarR_${i}`)!);
+
+    const tAxe = boneByName.get('tool_axe');
+    const tPick = boneByName.get('tool_pick');
+    const tHoe = boneByName.get('tool_hoe');
+    const tMallet = boneByName.get('tool_mallet');
+    const tKnife = boneByName.get('tool_knife');
+    const tBasket = boneByName.get('tool_basket');
+    const tSpear = boneByName.get('tool_spear');
+    let tools: UnitRig3D['tools'];
+    if (tAxe && tPick && tHoe && tMallet && tKnife && tBasket && tSpear) {
+      tAxe.scale.setScalar(TOOL_HIDDEN_SCALE);
+      tPick.scale.setScalar(TOOL_HIDDEN_SCALE);
+      tHoe.scale.setScalar(TOOL_HIDDEN_SCALE);
+      tMallet.scale.setScalar(TOOL_HIDDEN_SCALE);
+      tKnife.scale.setScalar(TOOL_HIDDEN_SCALE);
+      tBasket.scale.setScalar(TOOL_HIDDEN_SCALE);
+      tSpear.scale.setScalar(TOOL_HIDDEN_SCALE);
+      tools = {
+        axe: tAxe,
+        pick: tPick,
+        hoe: tHoe,
+        mallet: tMallet,
+        knife: tKnife,
+        basket: tBasket,
+        spear: tSpear,
+      };
+    }
+
+    const barrel = boneByName.get('barrel');
+    const sail = boneByName.get('sail');
+
+    return {
+      id: u.id,
+      key,
+      root,
+      bodyGroup,
+      upperTorso: boneByName.get('upperTorso'),
+      legFL: boneByName.get('legFL'),
+      kneeFL: boneByName.get('kneeFL'),
+      legFR: boneByName.get('legFR'),
+      kneeFR: boneByName.get('kneeFR'),
+      legBL: boneByName.get('legBL'),
+      kneeBL: boneByName.get('kneeBL'),
+      legBR: boneByName.get('legBR'),
+      kneeBR: boneByName.get('kneeBR'),
+      armR: boneByName.get('armR'),
+      elbowR: boneByName.get('elbowR'),
+      armL: boneByName.get('armL'),
+      elbowL: boneByName.get('elbowL'),
+      neck: boneByName.get('neck'),
+      head: boneByName.get('head'),
+      tail: boneByName.get('tail'),
+      trunkUpper: boneByName.get('trunkUpper'),
+      trunkLower: boneByName.get('trunkLower'),
+      earL: boneByName.get('earL'),
+      earR: boneByName.get('earR'),
+      cape: boneByName.get('cape'),
+      wheels: wheels.length > 0 ? wheels : undefined,
+      barrel,
+      barrelBaseZ: barrel ? barrel.position.z : 0,
+      sail,
+      sailBaseScaleZ: sail ? sail.scale.z : 1,
+      oarsL: oarsL.length > 0 ? oarsL : undefined,
+      oarsR: oarsR.length > 0 ? oarsR : undefined,
+      tools,
+      x,
+      z,
+      displayYaw,
+      walkCycle,
+      lastDustAt: 0,
+      lastSparkAt: 0,
+      lastSlashAt: -10,
+      lastType: u.type,
+      lastTeamColor: teamColor,
+      lastTier: upgradeTier,
+      lastCarry: carryTag,
+      lastOwned: u.ownerId > 0,
+      lastToolMask: 0,
+      atlasRow,
+      bonesDirty: true,
+      writeAtlasRow,
+    };
   }
 
   private buildRig(
@@ -762,35 +1270,6 @@ export class Units3DManager {
     const root = new THREE.Group();
     const bodyGroup = new THREE.Group();
     root.add(bodyGroup);
-
-    const ringMesh = new THREE.Mesh(
-      this.ringGeom,
-      new THREE.MeshBasicMaterial({
-        color: '#ffe066',
-        transparent: true,
-        opacity: 0.9,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      }),
-    );
-    ringMesh.position.y = 0.04;
-    ringMesh.scale.setScalar(Math.max(0.38, def.radius * 1.48));
-    ringMesh.visible = false;
-    root.add(ringMesh);
-
-    const auraMesh = new THREE.Mesh(
-      this.auraGeom,
-      new THREE.MeshBasicMaterial({
-        color: '#ffd54f',
-        transparent: true,
-        opacity: 0.72,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      }),
-    );
-    auraMesh.position.y = 0.05;
-    auraMesh.visible = false;
-    root.add(auraMesh);
 
     // Rich PBR Materials with Procedural Normal Maps (Brocade Silk, Wootz Damascus Steel, Wrinkled Elephant Hide!)
     const teamMat = this.getMat(`u_team_${teamColor}`, {
@@ -851,8 +1330,8 @@ export class Units3DManager {
       key,
       root,
       bodyGroup,
-      ringMesh,
-      auraMesh,
+      barrelBaseZ: 0,
+      sailBaseScaleZ: 1,
       x,
       z,
       displayYaw,
@@ -860,6 +1339,15 @@ export class Units3DManager {
       lastDustAt: 0,
       lastSparkAt: 0,
       lastSlashAt: -10,
+      lastType: u.type,
+      lastTeamColor: teamColor,
+      lastTier: upgradeTier,
+      lastCarry: carryTag,
+      lastOwned: u.ownerId > 0,
+      lastToolMask: 0,
+      atlasRow: 0,
+      bonesDirty: true,
+      writeAtlasRow: () => {},
     };
 
     const add = (
@@ -1616,12 +2104,33 @@ export class Units3DManager {
   }
 
   dispose(): void {
-    for (const r of this.rigs.values()) this.group.remove(r.root);
     this.rigs.clear();
+    for (const batch of this.batches.values()) {
+      for (const m of batch.meshes) {
+        this.group.remove(m);
+        m.dispose();
+      }
+    }
+    this.batches.clear();
+    for (const tmpl of this.rigTemplates.values()) {
+      for (const p of tmpl.parts) p.geometry.dispose();
+    }
+    this.rigTemplates.clear();
+    this.boneAtlas.dispose();
+    this.skinnedPbrMat.dispose();
+    this.skinnedDepthMat.dispose();
+    for (const m of this.instTexMats.values()) m.dispose();
+    this.instTexMats.clear();
     for (const m of this.mats.values()) m.dispose();
     this.mats.clear();
     this.meshes.dispose();
+    this.group.remove(this.ringPool);
+    this.ringPool.dispose();
+    this.group.remove(this.auraPool);
+    this.auraPool.dispose();
     this.ringGeom.dispose();
     this.auraGeom.dispose();
+    this.ringMat.dispose();
+    this.auraMat.dispose();
   }
 }

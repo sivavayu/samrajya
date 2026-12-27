@@ -1,4 +1,5 @@
-import type { CivId, UnitTypeId } from '../types.js';
+import type { BuildingTypeId, CivId, TechId, UnitTypeId } from '../types.js';
+import { UNITS } from './units.js';
 
 export type ArchitectureStyle =
   | 'dravidian_gopuram'
@@ -83,6 +84,9 @@ export interface CivilizationDef {
   templeName: string;
   wonderName: string;
   wonderSubtitle: string;
+  disabledBuildings?: BuildingTypeId[];
+  disabledUnits?: UnitTypeId[];
+  disabledTechs?: TechId[];
   highlights: string[];
   bonuses: CivilizationBonuses;
 }
@@ -138,6 +142,8 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     templeName: 'Dravidian Vimana Mandir',
     wonderName: 'Brihadeeswarar Grand Temple',
     wonderSubtitle: 'Great Living Chola Granite Vimana of Thanjavur (1010 CE)',
+    disabledUnits: ['horse_archer'],
+    disabledTechs: ['araba_doctrine', 'stirrup_barding'],
     highlights: [
       'Eri Irrigation: Baoli/Eri tanks cost 25% less and boost nearby farms by +35% (vs +20%).',
       'Ayyavole Guilds: +30% Bazaar trade gold and +0.6 passive Gold/s per Bazaar.',
@@ -175,6 +181,8 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     templeName: 'Nagara Shikhara Mandir',
     wonderName: 'Vijaya Stambha',
     wonderSubtitle: 'Nine-Story Tower of Victory at Chittorgarh (1448 CE)',
+    disabledUnits: ['fire_ship', 'cannon_frigate'],
+    disabledTechs: ['araba_doctrine', 'ayyavole_guilds'],
     highlights: [
       'Durga Hill-Forts: Stone Walls, Gates, and Burj Towers cost 25% less and have +35% HP.',
       'Kshatriya Horsemanship: Cavalry train 25% faster at Ashvashalas.',
@@ -211,6 +219,8 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     templeName: 'Alai Darwaza Madrasa',
     wonderName: 'Qutb Minar Victory Tower',
     wonderSubtitle: 'Fluted Red Sandstone Victory Minaret of Delhi (1199 CE)',
+    disabledUnits: ['cannon_frigate'],
+    disabledTechs: ['eri_hydraulics', 'araba_doctrine'],
     highlights: [
       'Alauddin’s Regulated Bazaar: Market returns 90% value (vs 75%) and all units cost 12% less.',
       'Iqta Administration: +15% Gold mining and passive tax trickle scaling with population.',
@@ -248,6 +258,8 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     templeName: 'Raya Gopuram & Mandapa',
     wonderName: 'Vittala Stone Chariot & Gopuram',
     wonderSubtitle: 'Granite Temple Chariot & Musical Pillars of Hampi (1513 CE)',
+    disabledUnits: ['horse_archer'],
+    disabledTechs: ['araba_doctrine'],
     highlights: [
       'Nayankara Network: Military buildings near a Rajadhani or Burj train units 30% faster.',
       'Spice & Diamond Trade: +20% Gold mining and +20% Bazaar trade income.',
@@ -284,6 +296,8 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     templeName: 'Imperial Marble Madrasa',
     wonderName: 'Taj Mahal',
     wonderSubtitle: 'White Makrana Marble Mausoleum & Charbagh of Agra (1648 CE)',
+    disabledUnits: ['chakram'],
+    disabledTechs: ['eri_hydraulics', 'ayyavole_guilds'],
     highlights: [
       'Mansabdari Administration: +5 population capacity per Rajadhani & Burj; Era advancement 20% faster.',
       'Imperial Karkhanas: Lohakara & Gunpowder technologies cost 25% less; gunpowder units deal +15% damage.',
@@ -322,6 +336,9 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     templeName: 'Hemadpanti Mandir & Deepamala',
     wonderName: 'Raigad Coronation Nagarkhana',
     wonderSubtitle: 'Mountain Sovereign Citadel & Throne Canopy of Swarajya (1674 CE)',
+    disabledBuildings: ['pilkhana'],
+    disabledUnits: ['war_elephant'],
+    disabledTechs: ['araba_doctrine', 'eri_hydraulics'],
     highlights: [
       'Ganimi Kava & Chauth: Damaging enemy buildings, villagers, or trade carts loots 6 Gold per strike.',
       'Sahyadri Hill-Forts: Walls, Gates, and Burj Towers build 40% faster and units gain +2 armor on hills.',
@@ -358,6 +375,8 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     templeName: 'Thousand Pillar Trikuta Mandir',
     wonderName: 'Ramappa Temple & Kala Thoranam',
     wonderSubtitle: 'UNESCO Floating-Brick Star Temple & Stone Archways (1213 CE)',
+    disabledUnits: ['horse_archer'],
+    disabledTechs: ['araba_doctrine', 'saltpeter_corning'],
     highlights: [
       'Chain-of-Tanks (Cheruvu): Baoli/Eri reservoirs cost 20% less and boost nearby farms by +30%.',
       'Warangal Granite Masonry: Castles, Walls, Gates, and Burj Towers have +25% HP and build 25% faster.',
@@ -378,6 +397,25 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
 };
 
 export const CIVILIZATION_LIST: CivilizationDef[] = Object.values(CIVILIZATIONS);
+
+export function isBuildingAvailableForCiv(civId: CivId, buildingId: BuildingTypeId): boolean {
+  const civ = CIVILIZATIONS[civId];
+  return !(civ.disabledBuildings?.includes(buildingId) ?? false);
+}
+
+export function isUnitAvailableForCiv(civId: CivId, unitId: UnitTypeId): boolean {
+  const civ = CIVILIZATIONS[civId];
+  const uDef = UNITS[unitId];
+  if (!uDef) return false;
+  if (uDef.civOnly && uDef.civOnly !== civId) return false;
+  if (civ.disabledUnits?.includes(unitId)) return false;
+  return true;
+}
+
+export function isTechAvailableForCiv(civId: CivId, techId: TechId): boolean {
+  const civ = CIVILIZATIONS[civId];
+  return !(civ.disabledTechs?.includes(techId) ?? false);
+}
 
 export const PLAYER_COLORS = [
   '#e07a16', // Bhagwa Saffron

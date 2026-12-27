@@ -193,8 +193,16 @@ describe('Chaturanga Combat Counters, Unique Units & Tactical Abilities', () => 
 
     sim.applyCommand(1, { type: 'patrol', unitIds: squad, x: 35, y: 30, formation: 'box' });
     expect(sim.units.get(squad[0])!.order.type).toBe('patrol');
-    for (let t = 0; t < 110; t++) sim.step();
-    expect(sim.units.get(squad[0])!.x).toBeGreaterThan(31);
+    let maxX = 0;
+    let sawReturnLeg = false;
+    for (let t = 0; t < 110; t++) {
+      sim.step();
+      const lead = sim.units.get(squad[0])!;
+      if (lead.x > maxX) maxX = lead.x;
+      if (lead.order.patrolLeg === 0) sawReturnLeg = true;
+    }
+    expect(maxX).toBeGreaterThan(33);
+    expect(sawReturnLeg).toBe(true);
   });
 
   it('allows Mandir Vaidya Monks to convert enemy soldiers to your empire', () => {

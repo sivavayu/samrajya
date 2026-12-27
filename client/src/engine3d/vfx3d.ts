@@ -4,25 +4,64 @@ import { WATER_Y } from './camera3d';
 import type { PbrTextureLibrary } from './pbrTextures';
 import type { Terrain3D } from './terrain3d';
 
-interface Particle3D {
-  sprite: THREE.Sprite;
+const MAX_POOL_PARTICLES = 180;
+
+const PARTICLE_VERT_GLSL = `
+attribute float aSize;
+attribute vec3 aColor;
+attribute float aAlpha;
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  vColor = aColor;
+  vAlpha = aAlpha;
+  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mvPos;
+  gl_PointSize = clamp(aSize * (620.0 / max(1.0, -mvPos.z)), 2.0, 96.0);
+}
+`;
+
+const PARTICLE_FRAG_GLSL = `
+precision mediump float;
+uniform sampler2D uSpriteTex;
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  if (vAlpha <= 0.005) discard;
+  vec4 tex = texture2D(uSpriteTex, gl_PointCoord);
+  float a = tex.a * vAlpha;
+  if (a <= 0.005) discard;
+  gl_FragColor = vec4(vColor * tex.rgb, a);
+}
+`;
+
+interface ParticleSlot {
+  x: number;
+  y: number;
+  z: number;
   vx: number;
   vy: number;
   vz: number;
   gravity: number;
   baseScale: number;
   growRate: number;
+  r: number;
+  g: number;
+  b: number;
   baseAlpha: number;
   age: number;
   life: number;
-  kind: 'dust' | 'smoke' | 'spark' | 'droplet' | 'fire' | 'blood';
+  additive: boolean;
 }
 
-interface PooledFlashLight {
-  light: THREE.PointLight;
+interface PooledFlashHalo {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
   age: number;
   life: number;
-  baseIntensity: number;
+  baseScale: number;
   active: boolean;
 }
 
@@ -35,9 +74,6 @@ interface SlashArc3D {
 }
 
 interface Bird3D {
-  group: THREE.Group;
-  wingL: THREE.Mesh;
-  wingR: THREE.Mesh;
   x: number;
   z: number;
   vx: number;
@@ -66,11 +102,36 @@ interface DeathCorpse3D {
  */
 export class Vfx3DManager {
   readonly group = new THREE.Group();
-  private particles: Particle3D[] = [];
-  private flashPool: PooledFlashLight[] = [];
+  private particles: ParticleSlot[] = [];
+  private flashPool: PooledFlashHalo[] = [];
   private slashArcs: SlashArc3D[] = [];
   private birds: Bird3D[] = [];
   private birdsReady = false;
+  private birdWingGeom: THREE.BoxGeometry | null = null;
+  private birdMat: THREE.MeshStandardMaterial | null = null;
+  private birdPool: THREE.InstancedMesh | null = null;
+  private birdDummy = new THREE.Object3D();
+
+  // 2 GPU-Batched Points particle clouds (Normal + Additive) -> 150 draw calls -> 2 draw calls & ZERO GC!
+  private normPosArr = new Float32Array(MAX_POOL_PARTICLES * 3);
+  private normSizeArr = new Float32Array(MAX_POOL_PARTICLES);
+  private normColArr = new Float32Array(MAX_POOL_PARTICLES * 3);
+  private normAlphaArr = new Float32Array(MAX_POOL_PARTICLES);
+  private normGeom: THREE.BufferGeometry;
+  private normMat: THREE.ShaderMaterial;
+  private normPoints: THREE.Points;
+
+  private addPosArr = new Float32Array(MAX_POOL_PARTICLES * 3);
+  private addSizeArr = new Float32Array(MAX_POOL_PARTICLES);
+  private addColArr = new Float32Array(MAX_POOL_PARTICLES * 3);
+  private addAlphaArr = new Float32Array(MAX_POOL_PARTICLES);
+  private addGeom: THREE.BufferGeometry;
+  private addMat: THREE.ShaderMaterial;
+  private addPoints: THREE.Points;
+
+  private readonly tmpColor = new THREE.Color();
+  private readonly aliveP = new Set<number>();
+  private readonly aliveFx = new Set<number>();
 
   private projPool = new Map<number, THREE.Mesh>();
   private projMats = new Map<string, THREE.MeshBasicMaterial>();
@@ -121,12 +182,65 @@ export class Vfx3DManager {
     this.corpseElephantGeom = new THREE.SphereGeometry(0.44, 10, 8);
     this.corpseShipGeom = new THREE.BoxGeometry(0.42, 0.22, 1.15);
 
-    // Pre-allocate 2 permanent PointLights (intensity = 0 when idle) so shader count NEVER changes!
+    // Build 2 GPU Points particle clouds (Normal for dust/smoke/blood/droplets, Additive for sparks/fire!)
+    const makeCloud = (
+      posArr: Float32Array,
+      sizeArr: Float32Array,
+      colArr: Float32Array,
+      alphaArr: Float32Array,
+      blending: THREE.Blending,
+    ) => {
+      const geom = new THREE.BufferGeometry();
+      const posAttr = new THREE.BufferAttribute(posArr, 3);
+      posAttr.setUsage(THREE.DynamicDrawUsage);
+      const sizeAttr = new THREE.BufferAttribute(sizeArr, 1);
+      sizeAttr.setUsage(THREE.DynamicDrawUsage);
+      const colAttr = new THREE.BufferAttribute(colArr, 3);
+      colAttr.setUsage(THREE.DynamicDrawUsage);
+      const alphaAttr = new THREE.BufferAttribute(alphaArr, 1);
+      alphaAttr.setUsage(THREE.DynamicDrawUsage);
+      geom.setAttribute('position', posAttr);
+      geom.setAttribute('aSize', sizeAttr);
+      geom.setAttribute('aColor', colAttr);
+      geom.setAttribute('aAlpha', alphaAttr);
+      geom.setDrawRange(0, 0);
+
+      const mat = new THREE.ShaderMaterial({
+        vertexShader: PARTICLE_VERT_GLSL,
+        fragmentShader: PARTICLE_FRAG_GLSL,
+        uniforms: { uSpriteTex: { value: this.pbr.softParticleTex } },
+        transparent: true,
+        depthWrite: false,
+        blending,
+      });
+      const pts = new THREE.Points(geom, mat);
+      pts.frustumCulled = false;
+      pts.renderOrder = 3;
+      this.group.add(pts);
+      return { geom, mat, pts };
+    };
+    const nc = makeCloud(this.normPosArr, this.normSizeArr, this.normColArr, this.normAlphaArr, THREE.NormalBlending);
+    this.normGeom = nc.geom;
+    this.normMat = nc.mat;
+    this.normPoints = nc.pts;
+    const ac = makeCloud(this.addPosArr, this.addSizeArr, this.addColArr, this.addAlphaArr, THREE.AdditiveBlending);
+    this.addGeom = ac.geom;
+    this.addMat = ac.mat;
+    this.addPoints = ac.pts;
+
+    // 2 pooled glowing muzzle-flash halo spheres (ZERO dynamic PointLights -> NUM_POINT_LIGHTS=0 globally!)
     for (let i = 0; i < 2; i++) {
-      const light = new THREE.PointLight('#ff9832', 0, 8.5, 1.5);
-      light.position.set(0, -50, 0);
-      this.group.add(light);
-      this.flashPool.push({ light, age: 0, life: 0.25, baseIntensity: 0, active: false });
+      const mat = new THREE.MeshBasicMaterial({
+        color: '#ff9832',
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const mesh = new THREE.Mesh(this.sphereFxGeom, mat);
+      mesh.visible = false;
+      this.group.add(mesh);
+      this.flashPool.push({ mesh, mat, age: 0, life: 0.25, baseScale: 1.5, active: false });
     }
 
     // Sweeping 140-degree curved ribbon geometry for gleaming kinetic 3D weapon slash trails!
@@ -357,13 +471,15 @@ export class Vfx3DManager {
     }
   }
 
-  /** Reuse one of the 2 pre-mounted PointLights -> ZERO shader recompilation lag spikes! */
+  /** Reuse one of the 2 pooled additive flash halos -> ZERO PointLights & ZERO shader overhead! */
   private triggerFlashLight(x: number, y: number, z: number, color: string, intensity: number, life: number): void {
     const slot = this.flashPool.find((f) => !f.active) ?? this.flashPool[0];
-    slot.light.color.set(color);
-    slot.light.position.set(x, y, z);
-    slot.light.intensity = intensity;
-    slot.baseIntensity = intensity;
+    slot.mat.color.set(color);
+    slot.mat.opacity = 0.52;
+    slot.mesh.position.set(x, y, z);
+    slot.baseScale = 0.8 + intensity * 0.22;
+    slot.mesh.scale.setScalar(slot.baseScale);
+    slot.mesh.visible = true;
     slot.age = 0;
     slot.life = life;
     slot.active = true;
@@ -382,37 +498,31 @@ export class Vfx3DManager {
     color: string;
     alpha: number;
     life: number;
-    kind: Particle3D['kind'];
+    kind: 'dust' | 'smoke' | 'spark' | 'droplet' | 'fire' | 'blood';
   }): void {
-    if (this.particles.length >= 150) {
-      const oldest = this.particles.shift()!;
-      this.group.remove(oldest.sprite);
-      (oldest.sprite.material as THREE.SpriteMaterial).dispose();
+    if (this.particles.length >= MAX_POOL_PARTICLES) {
+      // Overwrite oldest slot in O(1) via swap-pop
+      this.particles[0] = this.particles[this.particles.length - 1];
+      this.particles.pop();
     }
-    const mat = new THREE.SpriteMaterial({
-      map: this.pbr.softParticleTex,
-      color: cfg.color,
-      transparent: true,
-      opacity: cfg.alpha,
-      depthWrite: false,
-      blending: cfg.kind === 'spark' || cfg.kind === 'fire' ? THREE.AdditiveBlending : THREE.NormalBlending,
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.position.set(cfg.x, cfg.y, cfg.z);
-    sprite.scale.setScalar(cfg.scale);
-    this.group.add(sprite);
+    this.tmpColor.set(cfg.color);
     this.particles.push({
-      sprite,
+      x: cfg.x,
+      y: cfg.y,
+      z: cfg.z,
       vx: cfg.vx,
       vy: cfg.vy,
       vz: cfg.vz,
       gravity: cfg.gravity,
       baseScale: cfg.scale,
       growRate: cfg.growRate,
+      r: this.tmpColor.r,
+      g: this.tmpColor.g,
+      b: this.tmpColor.b,
       baseAlpha: cfg.alpha,
       age: 0,
       life: cfg.life,
-      kind: cfg.kind,
+      additive: cfg.kind === 'spark' || cfg.kind === 'fire',
     });
   }
 
@@ -568,38 +678,82 @@ export class Vfx3DManager {
     simTime: number,
     dtSec: number,
   ): void {
-    // 1. Update live volumetric 3D particles!
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
+    // 1. Update live volumetric 3D particles & pack into 2 GPU Points draw calls (ZERO GC!)
+    let normCount = 0;
+    let addCount = 0;
+    const pArr = this.particles;
+    let writeIdx = 0;
+    for (let i = 0; i < pArr.length; i++) {
+      const p = pArr[i];
       p.age += dtSec;
-      if (p.age >= p.life) {
-        this.group.remove(p.sprite);
-        (p.sprite.material as THREE.SpriteMaterial).dispose();
-        this.particles.splice(i, 1);
-        continue;
-      }
+      if (p.age >= p.life) continue;
+      if (writeIdx !== i) pArr[writeIdx] = p;
+      writeIdx++;
+
       const t = p.age / p.life;
       p.vy -= p.gravity * dtSec;
-      p.sprite.position.x += p.vx * dtSec;
-      p.sprite.position.y = Math.max(WATER_Y + 0.02, p.sprite.position.y + p.vy * dtSec);
-      p.sprite.position.z += p.vz * dtSec;
+      p.x += p.vx * dtSec;
+      p.y = Math.max(WATER_Y + 0.02, p.y + p.vy * dtSec);
+      p.z += p.vz * dtSec;
       const sc = Math.max(0.04, p.baseScale + p.growRate * p.age);
-      p.sprite.scale.setScalar(sc);
       const env = (t < 0.14 ? t / 0.14 : 1) * (1 - t) * (1 - t);
-      (p.sprite.material as THREE.SpriteMaterial).opacity = p.baseAlpha * env;
+      const alpha = p.baseAlpha * env;
+
+      if (p.additive) {
+        const k = addCount++;
+        const k3 = k * 3;
+        this.addPosArr[k3] = p.x;
+        this.addPosArr[k3 + 1] = p.y;
+        this.addPosArr[k3 + 2] = p.z;
+        this.addSizeArr[k] = sc;
+        this.addColArr[k3] = p.r;
+        this.addColArr[k3 + 1] = p.g;
+        this.addColArr[k3 + 2] = p.b;
+        this.addAlphaArr[k] = alpha;
+      } else {
+        const k = normCount++;
+        const k3 = k * 3;
+        this.normPosArr[k3] = p.x;
+        this.normPosArr[k3 + 1] = p.y;
+        this.normPosArr[k3 + 2] = p.z;
+        this.normSizeArr[k] = sc;
+        this.normColArr[k3] = p.r;
+        this.normColArr[k3 + 1] = p.g;
+        this.normColArr[k3 + 2] = p.b;
+        this.normAlphaArr[k] = alpha;
+      }
+    }
+    pArr.length = writeIdx;
+
+    this.normPoints.visible = normCount > 0;
+    if (normCount > 0) {
+      this.normGeom.setDrawRange(0, normCount);
+      (this.normGeom.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (this.normGeom.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
+      (this.normGeom.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
+      (this.normGeom.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
+    }
+    this.addPoints.visible = addCount > 0;
+    if (addCount > 0) {
+      this.addGeom.setDrawRange(0, addCount);
+      (this.addGeom.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (this.addGeom.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
+      (this.addGeom.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
+      (this.addGeom.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
     }
 
-    // 2. Update 2 permanently mounted pooled PointLight battle flashes (ZERO scene graph churn!)
+    // 2. Update 2 pooled additive flash halos
     for (let i = 0; i < this.flashPool.length; i++) {
       const f = this.flashPool[i];
       if (!f.active) continue;
       f.age += dtSec;
       if (f.age >= f.life) {
         f.active = false;
-        f.light.intensity = 0;
-        f.light.position.y = -50;
+        f.mesh.visible = false;
       } else {
-        f.light.intensity = f.baseIntensity * (1 - f.age / f.life);
+        const rem = 1 - f.age / f.life;
+        f.mat.opacity = 0.52 * rem;
+        f.mesh.scale.setScalar(f.baseScale * (0.75 + 0.45 * (1 - rem)));
       }
     }
 
@@ -620,7 +774,8 @@ export class Vfx3DManager {
     }
 
     // 3. Sync 3D Parabolic Projectiles (zero material allocation per arrow!)
-    const aliveP = new Set<number>();
+    const aliveP = this.aliveP;
+    aliveP.clear();
     for (const pr of projectiles) {
       aliveP.add(pr.id);
       let m = this.projPool.get(pr.id);
@@ -669,7 +824,8 @@ export class Vfx3DManager {
     }
 
     // 4. Sync 3D World Visual Effects (Shockwaves, Craters, Conversion Halos & Articulated Falling Deaths!)
-    const aliveFx = new Set<number>();
+    const aliveFx = this.aliveFx;
+    aliveFx.clear();
     for (const fx of effects) {
       const age = simTime - fx.createdAt;
       if (age < 0 || age > fx.duration) continue;
@@ -791,24 +947,17 @@ export class Vfx3DManager {
       }
     }
 
-    // 5. High-Soaring Ambient 3D Indian Kites/Eagles casting moving shadows!
+    // 5. High-Soaring Ambient 3D Indian Kites/Eagles batched in 1 single InstancedMesh (1 draw call total!)
     if (!this.birdsReady) {
       this.birdsReady = true;
-      const bMat = new THREE.MeshStandardMaterial({ color: '#382a1e', roughness: 0.8 });
+      this.birdWingGeom = new THREE.BoxGeometry(0.45, 0.03, 0.16);
+      this.birdMat = new THREE.MeshStandardMaterial({ color: '#382a1e', roughness: 0.8 });
+      this.birdPool = new THREE.InstancedMesh(this.birdWingGeom, this.birdMat, 8);
+      this.birdPool.castShadow = true;
+      this.birdPool.frustumCulled = false;
+      this.group.add(this.birdPool);
       for (let i = 0; i < 4; i++) {
-        const bg = new THREE.Group();
-        const wL = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.03, 0.16), bMat);
-        wL.position.x = -0.22;
-        wL.castShadow = true;
-        const wR = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.03, 0.16), bMat);
-        wR.position.x = 0.22;
-        wR.castShadow = true;
-        bg.add(wL, wR);
-        this.group.add(bg);
         this.birds.push({
-          group: bg,
-          wingL: wL,
-          wingR: wR,
           x: Math.random() * map.width,
           z: Math.random() * map.height,
           vx: 1.4 + Math.random() * 0.8,
@@ -818,26 +967,54 @@ export class Vfx3DManager {
         });
       }
     }
-    for (const b of this.birds) {
-      b.x += b.vx * dtSec;
-      b.z += b.vz * dtSec;
-      b.phase += dtSec * 5.0;
-      if (b.x > map.width + 6) b.x = -6;
-      if (b.z > map.height + 6) b.z = -6;
-      b.group.position.set(b.x, b.alt, b.z);
-      b.group.rotation.y = Math.atan2(b.vx, b.vz);
-      const flap = Math.sin(b.phase) * 0.35;
-      b.wingL.rotation.z = flap;
-      b.wingR.rotation.z = -flap;
+    if (this.birdPool) {
+      const dummy = this.birdDummy;
+      for (let i = 0; i < this.birds.length; i++) {
+        const b = this.birds[i];
+        b.x += b.vx * dtSec;
+        b.z += b.vz * dtSec;
+        b.phase += dtSec * 5.0;
+        if (b.x > map.width + 6) b.x = -6;
+        if (b.z > map.height + 6) b.z = -6;
+        const yaw = Math.atan2(b.vx, b.vz);
+        const flap = Math.sin(b.phase) * 0.35;
+        const cx = Math.cos(yaw);
+        const sx = Math.sin(yaw);
+        // Left wing
+        dummy.rotation.order = 'YXZ';
+        dummy.position.set(b.x - cx * 0.22, b.alt, b.z + sx * 0.22);
+        dummy.rotation.set(0, yaw, flap);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        this.birdPool.setMatrixAt(i * 2, dummy.matrix);
+        // Right wing
+        dummy.position.set(b.x + cx * 0.22, b.alt, b.z - sx * 0.22);
+        dummy.rotation.set(0, yaw, -flap);
+        dummy.updateMatrix();
+        this.birdPool.setMatrixAt(i * 2 + 1, dummy.matrix);
+      }
+      this.birdPool.instanceMatrix.needsUpdate = true;
     }
   }
 
   dispose(): void {
-    for (const p of this.particles) {
-      this.group.remove(p.sprite);
-      (p.sprite.material as THREE.SpriteMaterial).dispose();
-    }
     this.particles = [];
+    this.normGeom.dispose();
+    this.normMat.dispose();
+    this.addGeom.dispose();
+    this.addMat.dispose();
+    for (const f of this.flashPool) {
+      this.group.remove(f.mesh);
+      f.mat.dispose();
+    }
+    this.flashPool = [];
+    if (this.birdPool) {
+      this.group.remove(this.birdPool);
+      this.birdPool.dispose();
+      this.birdPool = null;
+    }
+    this.birdWingGeom?.dispose();
+    this.birdMat?.dispose();
     for (const m of this.projMats.values()) m.dispose();
     this.projMats.clear();
     for (const obj of this.fxPool.values()) {

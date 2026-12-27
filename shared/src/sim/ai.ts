@@ -1,5 +1,10 @@
 import { BUILDINGS } from '../data/buildings.js';
-import { CIVILIZATIONS } from '../data/civilizations.js';
+import {
+  CIVILIZATIONS,
+  isBuildingAvailableForCiv,
+  isTechAvailableForCiv,
+  isUnitAvailableForCiv,
+} from '../data/civilizations.js';
 import { ERAS } from '../data/eras.js';
 import { SCENARIOS } from '../data/scenarios.js';
 import { TECHS } from '../data/techs.js';
@@ -57,24 +62,36 @@ export class AIController {
     diff: AIDifficulty,
     st: AIState,
   ): void {
-    const myBuildings = Array.from(sim.buildings.values()).filter(
-      (b) => b.ownerId === player.id && b.hp > 0,
-    );
-    const myUnits = Array.from(sim.units.values()).filter(
-      (u) => u.ownerId === player.id && u.hp > 0,
-    );
-    const citadel = myBuildings.find((b) => b.type === 'rajadhani' && b.built);
-    const anchorX = citadel ? citadel.tileX + 1.5 : myUnits[0]?.x ?? sim.map.width / 2;
-    const anchorY = citadel ? citadel.tileY + 1.5 : myUnits[0]?.y ?? sim.map.height / 2;
-
-    const villagers = myUnits.filter((u) => u.type === 'villager');
-    const idleVillagers = villagers.filter((u) => u.order.type === 'idle');
-    const mySheep = myUnits.filter((u) => UNITS[u.type].isHerdable);
-    const myFishingBoats = myUnits.filter((u) => u.type === 'fishing_boat');
-    const military = myUnits.filter((u) => {
-      const d = UNITS[u.type];
-      return !d.canGather && !d.canTrade && !d.isHerdable && !d.isHuntable && d.domain !== 'water';
-    });
+    const myBuildings: import('../types.js').BuildingState[] = [];
+    let citadel: import('../types.js').BuildingState | undefined;
+    for (const b of sim.buildings.values()) {
+      if (b.ownerId === player.id && b.hp > 0) {
+        myBuildings.push(b);
+        if (!citadel && b.type === 'rajadhani' && b.built) citadel = b;
+      }
+    }
+    const villagers: import('../types.js').UnitState[] = [];
+    const idleVillagers: import('../types.js').UnitState[] = [];
+    const mySheep: import('../types.js').UnitState[] = [];
+    const myFishingBoats: import('../types.js').UnitState[] = [];
+    const military: import('../types.js').UnitState[] = [];
+    let firstUnit: import('../types.js').UnitState | undefined;
+    for (const u of sim.units.values()) {
+      if (u.ownerId !== player.id || u.hp <= 0) continue;
+      if (!firstUnit) firstUnit = u;
+      if (u.type === 'villager') {
+        villagers.push(u);
+        if (u.order.type === 'idle') idleVillagers.push(u);
+      } else if (u.type === 'fishing_boat') {
+        myFishingBoats.push(u);
+      } else {
+        const d = UNITS[u.type];
+        if (d.isHerdable) mySheep.push(u);
+        else if (!d.canGather && !d.canTrade && !d.isHuntable && d.domain !== 'water') military.push(u);
+      }
+    }
+    const anchorX = citadel ? citadel.tileX + 1.5 : firstUnit?.x ?? sim.map.width / 2;
+    const anchorY = citadel ? citadel.tileY + 1.5 : firstUnit?.y ?? sim.map.height / 2;
     const civ = CIVILIZATIONS[player.civ];
 
     // 0. Herd owned sheep right beneath our Rajadhani Citadel (authentic AoE II economy!)
@@ -197,7 +214,12 @@ export class AIController {
         this.tryBuildNear(sim, player, 'burj', anchorX, anchorY, 6, 12, builder.id);
       } else if (player.era >= 3 && !hasBuilding('castle') && player.resources.stone >= 550) {
         this.tryBuildNear(sim, player, 'castle', anchorX, anchorY, 6, 13, builder.id);
-      } else if (player.era >= 3 && !hasBuilding('pilkhana') && (player.civ === 'vijayanagara' || player.civ === 'chola' || diff === 'hard')) {
+      } else if (
+        player.era >= 3 &&
+        !hasBuilding('pilkhana') &&
+        isBuildingAvailableForCiv(player.civ, 'pilkhana') &&
+        (player.civ === 'vijayanagara' || player.civ === 'chola' || diff === 'hard')
+      ) {
         this.tryBuildNear(sim, player, 'pilkhana', anchorX, anchorY, 6, 12, builder.id);
       } else if (player.era >= 2 && !hasBuilding('topkhana') && (player.civ === 'mughal' || player.civ === 'sultanate' || player.era >= 3)) {
         this.tryBuildNear(sim, player, 'topkhana', anchorX, anchorY, 6, 12, builder.id);
@@ -226,6 +248,7 @@ export class AIController {
       ];
       for (const tid of priorityTechs) {
         if (player.techs.includes(tid)) continue;
+        if (!isTechAvailableForCiv(player.civ, tid)) continue;
         const tDef = TECHS[tid];
         if (tDef.era > player.era) continue;
         if (tDef.requires && !player.techs.includes(tDef.requires)) continue;
@@ -260,15 +283,18 @@ export class AIController {
     }
 
     // 8. Defend base or launch coordinated attack waves + trigger Tactical Abilities!
-    const enemyNearBase = Array.from(sim.units.values()).find(
-      (eu) =>
-        eu.hp > 0 &&
-        eu.ownerId > 0 &&
-        !UNITS[eu.type].isHerdable &&
-        !UNITS[eu.type].isHuntable &&
-        !sim.isAlly(player.id, eu.ownerId) &&
-        Math.hypot(eu.x - anchorX, eu.y - anchorY) < 16,
-    );
+    let enemyNearBase: import('../types.js').UnitState | undefined;
+    for (const eu of sim.units.values()) {
+      if (eu.hp <= 0 || eu.ownerId <= 0 || sim.isAlly(player.id, eu.ownerId)) continue;
+      const eDef = UNITS[eu.type];
+      if (eDef.isHerdable || eDef.isHuntable) continue;
+      const dx = eu.x - anchorX;
+      const dy = eu.y - anchorY;
+      if (dx * dx + dy * dy < 256) {
+        enemyNearBase = eu;
+        break;
+      }
+    }
 
     if (enemyNearBase && military.length > 0) {
       const defenders = military.filter((m) => m.order.type === 'idle' || Math.hypot(m.x - anchorX, m.y - anchorY) < 22);
@@ -360,7 +386,7 @@ export class AIController {
 
     const candidates = bDef.trains.filter((uid) => {
       const u = UNITS[uid];
-      return u.era <= player.era && (!u.civOnly || u.civOnly === player.civ);
+      return u.era <= player.era && isUnitAvailableForCiv(player.civ, uid);
     });
     if (candidates.length === 0) return null;
     // Prefer higher-era units

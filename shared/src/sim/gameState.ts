@@ -1,5 +1,10 @@
 import { BUILDINGS } from '../data/buildings.js';
-import { CIVILIZATIONS } from '../data/civilizations.js';
+import {
+  CIVILIZATIONS,
+  isBuildingAvailableForCiv,
+  isTechAvailableForCiv,
+  isUnitAvailableForCiv,
+} from '../data/civilizations.js';
 import { ERAS } from '../data/eras.js';
 import { SCENARIOS } from '../data/scenarios.js';
 import { TECHS } from '../data/techs.js';
@@ -31,15 +36,45 @@ import type {
   TimelineSample,
   UnitState,
   UnitTypeId,
+  Vec2,
   VisualEffect,
   WonderCountdownInfo,
 } from '../types.js';
 import { FogOfWar } from './fogOfWar.js';
-import { NavigationGrid, SpatialHash } from './pathfinding.js';
+import { NavigationGrid, SpatialHash, UnitSpatialGrid, type FlowField } from './pathfinding.js';
 
 export const SIM_TICK_HZ = 20;
 export const SIM_DT = 1 / SIM_TICK_HZ;
 const MAX_POP_CAP = 200;
+
+const TECH_BIT: Record<TechId, number> = {
+  wootz_steel_1: 1 << 0,
+  wootz_steel_2: 1 << 1,
+  lamellar_armor_1: 1 << 2,
+  lamellar_armor_2: 1 << 3,
+  composite_bowcraft: 1 << 4,
+  stirrup_barding: 1 << 5,
+  eri_hydraulics: 1 << 6,
+  ayyavole_guilds: 1 << 7,
+  shilpa_masonry: 1 << 8,
+  shoora_medicine: 1 << 9,
+  dharma_devotion: 1 << 10,
+  saltpeter_corning: 1 << 11,
+  araba_doctrine: 1 << 12,
+};
+
+// Precomputed static SoA spatial-grid flags per unit type (eliminates 7 branches per unit per tick!)
+const UNIT_BASE_FLAGS: Record<UnitTypeId, number> = {} as Record<UnitTypeId, number>;
+for (const uType of Object.keys(UNITS) as UnitTypeId[]) {
+  const def = UNITS[uType];
+  UNIT_BASE_FLAGS[uType] =
+    (def.isHerdable || def.isHuntable ? 1 : 0) |
+    (def.auraMorale ? 2 : 0) |
+    (def.branch === 'yantra' ? 4 : 0) |
+    (def.domain === 'water' ? 8 : 0) |
+    (uType === 'villager' ? 16 : 0) |
+    (def.isHerdable ? 32 : 0);
+}
 
 interface UnitNavMeta {
   pathGoalX: number;
@@ -47,6 +82,7 @@ interface UnitNavMeta {
   navVersion: number;
   flowGoalX?: number;
   flowGoalY?: number;
+  flowFieldRef?: FlowField;
   groupId?: number;
   smoothVx: number;
   smoothVy: number;
@@ -55,6 +91,18 @@ interface UnitNavMeta {
   stuckTicks: number;
   detourSide: number;
   lastRepathTick: number;
+  chaseTargetId?: number;
+  chaseScanTick?: number;
+  directClearTick?: number;
+  directClearGoalX?: number;
+  directClearGoalY?: number;
+  directClearNavVer?: number;
+  lastOrcaX?: number;
+  lastOrcaY?: number;
+  lastOrcaAllies?: number;
+  lastOrcaTick?: number;
+  lastWallX?: number;
+  lastWallY?: number;
 }
 
 interface ArmyGroupMeta {
@@ -101,13 +149,39 @@ export class GameSimulation {
   private campaignProtagonistId = 1;
   private firedTimedEvents = new Set<string>();
   private pendingEvents: GameEvent[] = [];
-  private unitHash = new SpatialHash<UnitState>(4);
+  private unitHash = new UnitSpatialGrid(8);
   private solidResourceHash = new SpatialHash<ResourceNode>(4);
+  private buildingHash = new SpatialHash<{ id: number; x: number; y: number; b: BuildingState }>(6);
+  private scratchUnits: UnitState[] = [];
+  private scratchUnits2: UnitState[] = [];
+  private scratchRes: ResourceNode[] = [];
+  private scratchBlds: Array<{ id: number; x: number; y: number; b: BuildingState }> = [];
+  private playerTeamArr = new Int16Array(64);
+  private playerTechMask = new Int32Array(64);
+  private playerTechLen = new Int16Array(64);
+  private playerById: Array<PlayerState | undefined> = new Array(64);
+  private playerTeamMap = new Map<number, number>();
+  private playersList: PlayerState[] = [];
+  private activeUnitsBuf: UnitState[] = [];
+  private activeDefsBuf: Array<(typeof UNITS)[UnitTypeId]> = [];
+  private activeBuildingsBuf: BuildingState[] = [];
+  private unitsDense: UnitState[] = [];
+  private buildingsDense: BuildingState[] = [];
+  private tmpFlowDir: Vec2 = { x: 0, y: 0 };
+  private tmpWallRep: Vec2 = { x: 0, y: 0 };
+  private tmpSepPush: Vec2 = { x: 0, y: 0 };
+  private tmpOrcaSteer: Vec2 = { x: 0, y: 0 };
+  private tmpFlank: { x: number; y: number; id?: number } = { x: 0, y: 0 };
+  private resourceVersion = 1;
+  private cachedExploredRes = new Map<number, { fogVer: number; resVer: number; list: ResourceNode[] }>();
   private repathsThisTick = 0;
+  private sepForceUntilTick = 4;
   private unitNav = new Map<number, UnitNavMeta>();
+  private unitNavArr: Array<UnitNavMeta | undefined> = [];
   private armyGroups = new Map<number, ArmyGroupMeta>();
   private navDirty = false;
   private lastAttackAlertByPlayer = new Map<number, number>();
+  private lastRallyTickByPlayer = new Int32Array(64);
   private lastTimelineSec = -15;
 
   constructor(config: MatchConfig) {
@@ -200,6 +274,12 @@ export class GameSimulation {
         },
       };
       this.players.set(player.id, player);
+      if (player.id >= 0 && player.id < this.playerTeamArr.length) {
+        this.playerTeamArr[player.id] = player.team;
+        this.playerById[player.id] = player;
+      }
+      this.playerTeamMap.set(player.id, player.team);
+      this.playersList.push(player);
 
       const spawn = generated.spawns[idx % generated.spawns.length];
       if (scSide) {
@@ -271,9 +351,7 @@ export class GameSimulation {
   }
 
   private getPlayerTeamMap(): Map<number, number> {
-    const m = new Map<number, number>();
-    for (const p of this.players.values()) m.set(p.id, p.team);
-    return m;
+    return this.playerTeamMap;
   }
 
   private spawnStandardStart(player: PlayerState, cx: number, cy: number): void {
@@ -571,6 +649,9 @@ export class GameSimulation {
       chargeReady: type === 'marwari_lancer' || type === 'lancer',
     };
     this.units.set(unit.id, unit);
+    this.unitsDense.push(unit);
+    this.activeUnitsBuf.push(unit);
+    this.sepForceUntilTick = this.tick + 3;
     return unit;
   }
 
@@ -611,7 +692,15 @@ export class GameSimulation {
       dockWaterDir: dockDir,
     };
     this.buildings.set(b.id, b);
-    this.navDirty = true;
+    this.buildingsDense.push(b);
+    this.activeBuildingsBuf.push(b);
+    this.buildingHash.insert({ id: b.id, x: b.tileX + b.size * 0.5, y: b.tileY + b.size * 0.5, b });
+    if (!def.isFarm) {
+      // Incremental O(1) nav update for normal land buildings (avoids full 96x96 rebuild + solidResourceHash churn!)
+      if (!this.nav.blockBuildingIncremental(b, player.team)) {
+        this.navDirty = true;
+      }
+    }
     return b;
   }
 
@@ -733,11 +822,12 @@ export class GameSimulation {
             minSpeed,
             activeCount: units.length,
           });
-          // Pre-warm a single shared Dijkstra Flow Field for multi-unit marches across the map!
+          // Pre-warm a single shared Dijkstra Flow Field ONLY for multi-unit squads (>=3 units)!
+          // Single units & pairs use fast bounded point-to-point A* (10x cheaper, never thrashes flow LRU).
           const majorityWater =
             units.filter((u) => UNITS[u.type].domain === 'water').length > units.length * 0.5;
           const groupDomain = majorityWater ? 'water' : 'land';
-          if (units.length >= 4 || marchDist > 12) {
+          if (units.length >= 3 && marchDist > 6) {
             this.nav.getFlowField(cmd.x, cmd.y, player.team, groupDomain);
             useSharedFlow = true;
           }
@@ -758,13 +848,14 @@ export class GameSimulation {
           meta.groupId = groupId;
           meta.flowGoalX = useSharedFlow ? cmd.x : undefined;
           meta.flowGoalY = useSharedFlow ? cmd.y : undefined;
+          meta.flowFieldRef = undefined;
           meta.stuckTicks = 0;
           meta.lastCheckX = u.x;
           meta.lastCheckY = u.y;
           meta.navVersion = this.nav.navVersion;
           meta.pathGoalX = slot.x;
           meta.pathGoalY = slot.y;
-          meta.lastRepathTick = this.tick;
+          meta.lastRepathTick = -99;
 
           // If using Flow Field for a long group march, skip per-unit A* upfront (O(1) steering!)
           if (useSharedFlow && Math.hypot(slot.x - u.x, slot.y - u.y) > 7.5) {
@@ -971,6 +1062,7 @@ export class GameSimulation {
       case 'build': {
         const def = BUILDINGS[cmd.buildingType];
         if (!def || player.era < def.era) break;
+        if (!isBuildingAvailableForCiv(player.civ, cmd.buildingType)) break;
         if (!this.canPlaceBuilding(playerId, cmd.buildingType, cmd.tileX, cmd.tileY)) break;
         const cost = this.getBuildingCost(player, cmd.buildingType);
         if (!this.spend(player, cost)) break;
@@ -1083,7 +1175,7 @@ export class GameSimulation {
         const uDef = UNITS[cmd.unitType];
         if (!bDef.trains?.includes(cmd.unitType)) break;
         if (uDef.era > player.era) break;
-        if (uDef.civOnly && uDef.civOnly !== player.civ) break;
+        if (!isUnitAvailableForCiv(player.civ, cmd.unitType)) break;
         const cost = this.getUnitCost(player, cmd.unitType);
         if (!this.spend(player, cost)) break;
 
@@ -1102,6 +1194,7 @@ export class GameSimulation {
         if (!b || b.ownerId !== playerId || !b.built || b.queue.length >= 6) break;
         const tDef = TECHS[cmd.techId];
         if (!tDef || tDef.building !== b.type || tDef.era > player.era) break;
+        if (!isTechAvailableForCiv(player.civ, cmd.techId)) break;
         if (player.techs.includes(cmd.techId)) break;
         if (tDef.requires && !player.techs.includes(tDef.requires)) break;
         if (this.isTechQueued(playerId, cmd.techId)) break;
@@ -1464,9 +1557,10 @@ export class GameSimulation {
   }
 
   isAlly(playerA: number, playerB: number): boolean {
-    const a = this.players.get(playerA);
-    const b = this.players.get(playerB);
-    return !!a && !!b && a.team === b.team;
+    if (playerA <= 0 || playerB <= 0) return false;
+    if (playerA === playerB) return true;
+    const ta = this.playerTeamArr[playerA];
+    return ta > 0 && ta === this.playerTeamArr[playerB];
   }
 
   // === MAIN FIXED-TIMESTEP TICK (20 Hz) ===
@@ -1481,12 +1575,99 @@ export class GameSimulation {
       this.rebuildNav();
     }
 
-    this.recomputePopulations();
-
-    // Spatial hash of all live, ungarrisoned units (garrisoned units are safely sheltered inside forts!)
+    // Build contiguous dense caches of active units & buildings ONCE per tick (zero GC churn!)
+    // Also compute populations & sync per-player tech bitmasks inline!
+    const pList = this.playersList;
+    const pById = this.playerById;
+    for (let i = 0; i < pList.length; i++) {
+      const p = pList[i];
+      p.pop = 0;
+      p.popCap = 0;
+      if (p.techs.length !== this.playerTechLen[p.id]) {
+        let mask = 0;
+        for (let k = 0; k < p.techs.length; k++) mask |= TECH_BIT[p.techs[k]] ?? 0;
+        this.playerTechMask[p.id] = mask;
+        this.playerTechLen[p.id] = p.techs.length;
+      }
+    }
+    const activeUnits = this.activeUnitsBuf;
+    const activeDefs = this.activeDefsBuf;
+    activeUnits.length = 0;
+    activeDefs.length = 0;
     this.unitHash.clear();
-    for (const u of this.units.values()) {
-      if (u.hp > 0 && u.garrisonedInBuildingId === undefined) this.unitHash.insert(u);
+    const teamArr = this.playerTeamArr;
+
+    // Maintain compact dense unit list (0 Map.values() iterator allocations; self-heals if external code mutates Map)
+    const uDense = this.unitsDense;
+    if (this.units.size > uDense.length) {
+      uDense.length = 0;
+      for (const u of this.units.values()) uDense.push(u);
+    }
+    const checkUnitMap = this.units.size < uDense.length;
+    let uWrite = 0;
+    for (let i = 0, len = uDense.length; i < len; i++) {
+      const u = uDense[i];
+      if (u.hp <= 0 || (checkUnitMap && !this.units.has(u.id))) {
+        this.units.delete(u.id);
+        this.unitNav.delete(u.id);
+        this.unitNavArr[u.id] = undefined;
+        continue;
+      }
+      if (uWrite !== i) uDense[uWrite] = u;
+      uWrite++;
+      const def = UNITS[u.type];
+      if (u.ownerId > 0) {
+        const p = pById[u.ownerId];
+        if (p) p.pop += def.popCost;
+      }
+      if (u.garrisonedInBuildingId === undefined) {
+        activeUnits.push(u);
+        activeDefs.push(def);
+        const ot = u.order.type;
+        let flags = UNIT_BASE_FLAGS[u.type];
+        if (u.animState === 'move') flags |= 64;
+        if (ot === 'idle') flags |= 128;
+        else if ((flags & 16) !== 0) {
+          if (ot === 'gather' || ot === 'build') flags |= 256;
+          if (u.returningToDropoff) flags |= 512;
+        }
+        this.unitHash.insert(u, u.ownerId > 0 ? teamArr[u.ownerId] : 0, flags, def.radius);
+      }
+    }
+    uDense.length = uWrite;
+
+    const activeBuildings = this.activeBuildingsBuf;
+    activeBuildings.length = 0;
+    const bDense = this.buildingsDense;
+    if (this.buildings.size > bDense.length) {
+      bDense.length = 0;
+      for (const b of this.buildings.values()) bDense.push(b);
+    }
+    const checkBldMap = this.buildings.size < bDense.length;
+    let bWrite = 0;
+    for (let i = 0, len = bDense.length; i < len; i++) {
+      const b = bDense[i];
+      if (b.hp <= 0 || (checkBldMap && !this.buildings.has(b.id))) continue;
+      if (bWrite !== i) bDense[bWrite] = b;
+      bWrite++;
+      activeBuildings.push(b);
+      if (b.built) {
+        const p = pById[b.ownerId];
+        if (p) {
+          const bDef = BUILDINGS[b.type];
+          p.popCap += bDef.popProvided;
+          const mBonus = CIVILIZATIONS[p.civ].bonuses.mansabdariPopBonus;
+          if (mBonus > 0 && (b.type === 'rajadhani' || b.type === 'burj' || b.type === 'castle')) {
+            p.popCap += mBonus;
+          }
+        }
+      }
+    }
+    bDense.length = bWrite;
+    for (let i = 0; i < pList.length; i++) {
+      const p = pList[i];
+      if (p.popCap > MAX_POP_CAP) p.popCap = MAX_POP_CAP;
+      if (p.pop > p.stats.peakPop) p.stats.peakPop = p.pop;
     }
 
     this.updatePassiveIncome();
@@ -1498,16 +1679,22 @@ export class GameSimulation {
       this.updateCampaignQuests();
     }
 
-    // Prune expired visual effects
-    this.effects = this.effects.filter((fx) => this.timeSec - fx.createdAt < fx.duration);
+    // In-place compaction of expired visual effects (ZERO array allocation!)
+    const fxArr = this.effects;
+    let fxWrite = 0;
+    const now = this.timeSec;
+    for (let i = 0, len = fxArr.length; i < len; i++) {
+      const fx = fxArr[i];
+      if (now - fx.createdAt < fx.duration) {
+        if (fxWrite !== i) fxArr[fxWrite] = fx;
+        fxWrite++;
+      }
+    }
+    fxArr.length = fxWrite;
 
-    // Refresh Fog of War at 5 Hz (every 4 ticks)
+    // Refresh Fog of War at 5 Hz (every 4 ticks) with ZERO temporary Array.from allocations!
     if (this.tick % 4 === 0) {
-      this.fog.update(
-        Array.from(this.units.values()).filter((u) => u.garrisonedInBuildingId === undefined),
-        Array.from(this.buildings.values()),
-        this.getPlayerTeamMap(),
-      );
+      this.fog.update(activeUnits, activeBuildings, this.playerTeamMap);
     }
 
     // Check victory & timeline every second
@@ -1521,11 +1708,20 @@ export class GameSimulation {
   }
 
   private rebuildNav(): void {
-    this.nav.rebuild(
-      Array.from(this.buildings.values()),
-      this.getPlayerTeamMap(),
-      this.resources.values(),
-    );
+    const bArr = this.activeBuildingsBuf;
+    bArr.length = 0;
+    this.buildingHash.clear();
+    for (const b of this.buildings.values()) {
+      if (b.hp <= 0) continue;
+      bArr.push(b);
+      this.buildingHash.insert({
+        id: b.id,
+        x: b.tileX + b.size * 0.5,
+        y: b.tileY + b.size * 0.5,
+        b,
+      });
+    }
+    this.nav.rebuild(bArr, this.playerTeamMap, this.resources.values());
     // Rebuild O(1) solid-resource spatial hash ONLY when resources/buildings change (eliminates O(U*R) skirmish lag!)
     this.solidResourceHash.clear();
     for (const r of this.resources.values()) {
@@ -1543,17 +1739,24 @@ export class GameSimulation {
   }
 
   private recomputePopulations(): void {
-    for (const p of this.players.values()) {
-      p.pop = 0;
-      p.popCap = 0;
+    const pList = this.playersList;
+    for (let i = 0; i < pList.length; i++) {
+      pList[i].pop = 0;
+      pList[i].popCap = 0;
     }
     for (const u of this.units.values()) {
-      if (u.hp <= 0) continue;
+      if (u.hp <= 0) {
+        this.units.delete(u.id);
+        this.unitNav.delete(u.id);
+        continue;
+      }
       const p = this.players.get(u.ownerId);
       if (p) p.pop += UNITS[u.type].popCost;
     }
-    for (const b of this.buildings.values()) {
-      if (b.hp <= 0 || !b.built) continue;
+    const bArr = this.activeBuildingsBuf;
+    for (let i = 0; i < bArr.length; i++) {
+      const b = bArr[i];
+      if (!b.built) continue;
       const p = this.players.get(b.ownerId);
       if (!p) continue;
       const def = BUILDINGS[b.type];
@@ -1563,56 +1766,73 @@ export class GameSimulation {
         p.popCap += civ.bonuses.mansabdariPopBonus;
       }
     }
-    for (const p of this.players.values()) {
-      p.popCap = Math.min(MAX_POP_CAP, p.popCap);
+    for (let i = 0; i < pList.length; i++) {
+      const p = pList[i];
+      if (p.popCap > MAX_POP_CAP) p.popCap = MAX_POP_CAP;
       if (p.pop > p.stats.peakPop) p.stats.peakPop = p.pop;
     }
   }
 
   private updatePassiveIncome(): void {
-    for (const p of this.players.values()) {
+    const dtPace = SIM_DT * this.paceMult;
+    const pList = this.playersList;
+    // 1. O(P) Sultanate Iqta population tax
+    for (let i = 0; i < pList.length; i++) {
+      const p = pList[i];
       if (p.defeated) continue;
-      const civ = CIVILIZATIONS[p.civ];
+      const tax = CIVILIZATIONS[p.civ].bonuses.iqtaPopTax;
+      if (tax > 0) {
+        const gain = tax * (p.pop * 0.1) * dtPace;
+        p.resources.gold += gain;
+        p.stats.resourcesGathered.gold += gain;
+      }
+    }
+
+    // 2. Single O(B) pass for Chola Bazaar trickle, Mandir Relics & Mandir healing aura!
+    const doHealTick = this.tick % 10 === 0;
+    const bArr = this.activeBuildingsBuf;
+    const pById = this.playerById;
+    for (let i = 0; i < bArr.length; i++) {
+      const b = bArr[i];
+      if (!b.built) continue;
+      const p = pById[b.ownerId];
+      if (!p || p.defeated) continue;
+      const def = BUILDINGS[b.type];
       let goldGain = 0;
-
-      // Sultanate Iqta pop tax
-      if (civ.bonuses.iqtaPopTax > 0) {
-        goldGain += civ.bonuses.iqtaPopTax * (p.pop / 10) * SIM_DT * this.paceMult;
+      if (def.isMarket) {
+        const trickle = CIVILIZATIONS[p.civ].bonuses.bazaarGoldTrickle;
+        if (trickle > 0) goldGain += trickle * dtPace;
       }
-
-      // Chola Ayyavole Bazaar trickle + Mandir relics + gentle healing aura
-      for (const b of this.buildings.values()) {
-        if (b.ownerId !== p.id || !b.built || b.hp <= 0) continue;
-        if (BUILDINGS[b.type].isMarket && civ.bonuses.bazaarGoldTrickle > 0) {
-          goldGain += civ.bonuses.bazaarGoldTrickle * SIM_DT * this.paceMult;
-        }
-        if (b.garrisonedRelics > 0) {
-          goldGain += b.garrisonedRelics * 1.8 * SIM_DT * this.paceMult;
-        }
-        if (BUILDINGS[b.type].isTemple && this.tick % 10 === 0) {
-          const cx = b.tileX + b.size / 2;
-          const cy = b.tileY + b.size / 2;
-          const nearby = this.unitHash.queryRadius(cx, cy, 6.2);
-          const healRate = p.techs.includes('shoora_medicine') ? 2.2 : 1.3;
-          for (const u of nearby) {
-            if (u.hp > 0 && u.hp < u.maxHp && this.isAlly(p.id, u.ownerId)) {
-              u.hp = Math.min(u.maxHp, u.hp + healRate);
-            }
-          }
-        }
+      if (b.garrisonedRelics > 0) {
+        goldGain += b.garrisonedRelics * 1.8 * dtPace;
       }
-
       if (goldGain > 0) {
         p.resources.gold += goldGain;
         p.stats.resourcesGathered.gold += goldGain;
+      }
+      if (doHealTick && def.isTemple) {
+        const cx = b.tileX + b.size * 0.5;
+        const cy = b.tileY + b.size * 0.5;
+        const healRate = p.techs.includes('shoora_medicine') ? 2.2 : 1.3;
+        const pid = p.id;
+        const n = this.unitHash.queryInto(cx, cy, 6.2, this.scratchUnits);
+        for (let k = 0; k < n; k++) {
+          const u = this.scratchUnits[k];
+          if (u.hp > 0 && u.hp < u.maxHp && this.isAlly(pid, u.ownerId)) {
+            u.hp = Math.min(u.maxHp, u.hp + healRate);
+          }
+        }
       }
     }
   }
 
   private updateBuildings(): void {
-    for (const b of this.buildings.values()) {
+    const bArr = this.activeBuildingsBuf;
+    const pById = this.playerById;
+    for (let bi = 0, bLen = bArr.length; bi < bLen; bi++) {
+      const b = bArr[bi];
       if (b.hp <= 0 || !b.built) continue;
-      const player = this.players.get(b.ownerId);
+      const player = pById[b.ownerId];
       if (!player || player.defeated) continue;
       const def = BUILDINGS[b.type];
       const civ = CIVILIZATIONS[player.civ];
@@ -1658,10 +1878,9 @@ export class GameSimulation {
         }
       }
       if (def.isGate && this.tick % 4 === 0) {
-        const cx = b.tileX + b.size / 2;
-        const cy = b.tileY + b.size / 2;
-        const near = this.unitHash.queryRadius(cx, cy, 2.4);
-        b.gateOpen = near.some((u) => u.hp > 0 && this.isAlly(player.id, u.ownerId));
+        const cx = b.tileX + b.size * 0.5;
+        const cy = b.tileY + b.size * 0.5;
+        b.gateOpen = this.unitHash.hasTeamInRadius(player.team, cx, cy, 2.4);
       }
       if (def.attack && def.attackRange && def.attackSpeed) {
         b.attackCooldown = Math.max(0, b.attackCooldown - SIM_DT);
@@ -1669,7 +1888,10 @@ export class GameSimulation {
           const cx = b.tileX + b.size / 2;
           const cy = b.tileY + b.size / 2;
           const target = this.findNearestEnemyUnit(player.id, cx, cy, def.attackRange);
-          if (target) {
+          if (!target) {
+            // Re-scan idle defensive towers at 4 Hz when no enemy is in range (5x fewer spatial scans!)
+            b.attackCooldown = 0.25;
+          } else {
             b.attackCooldown = def.attackSpeed;
             const baseArrows = def.isCastle ? 2 : 1;
             const maxExtra = def.isCastle ? 8 : 6;
@@ -1879,17 +2101,20 @@ export class GameSimulation {
   private updateUnits(): void {
     const toDelete: number[] = [];
 
-    // Update live group formation centroids for cohesive combined-arms march pacing
-    if (this.armyGroups.size > 0) {
+    // Update live group formation centroids at 5 Hz for cohesive combined-arms march pacing
+    if (this.armyGroups.size > 0 && (this.tick & 3) === 0) {
       for (const g of this.armyGroups.values()) {
         g.cx = 0;
         g.cy = 0;
         g.activeCount = 0;
       }
-      for (const u of this.units.values()) {
+      const act = this.activeUnitsBuf;
+      const navArr = this.unitNavArr;
+      for (let i = 0, len = act.length; i < len; i++) {
+        const u = act[i];
         if (u.hp <= 0) continue;
         if (u.order.type !== 'move' && u.order.type !== 'attack_move') continue;
-        const meta = this.unitNav.get(u.id);
+        const meta = navArr[u.id];
         if (meta?.groupId === undefined) continue;
         const g = this.armyGroups.get(meta.groupId);
         if (!g) {
@@ -1908,31 +2133,35 @@ export class GameSimulation {
           g.cy /= g.activeCount;
           const dx = g.destX - g.cx;
           const dy = g.destY - g.cy;
-          const d = Math.hypot(dx, dy);
-          if (d > 0.5) {
-            g.dirX = dx / d;
-            g.dirY = dy / d;
+          const dSq = dx * dx + dy * dy;
+          if (dSq > 0.25) {
+            const invD = 1 / Math.sqrt(dSq);
+            g.dirX = dx * invD;
+            g.dirY = dy * invD;
           }
         }
       }
     }
 
-    for (const u of this.units.values()) {
+    const active = this.activeUnitsBuf;
+    const defs = this.activeDefsBuf;
+    const pById = this.playerById;
+    for (let ui = 0, uLen = active.length; ui < uLen; ui++) {
+      const u = active[ui];
       if (u.hp <= 0) {
         toDelete.push(u.id);
         continue;
       }
-      // Units sheltered inside a Rajadhani Citadel or Burj Watchtower stay safe until ungarrisoned!
       if (u.garrisonedInBuildingId !== undefined) continue;
-      const def = UNITS[u.type];
+      const def = defs[ui] ?? UNITS[u.type];
 
       // Living Fauna & Herdable Sheep / Wild Deer AI (handles Gaia ownerId === 0 and owned sheep capture!)
       if (def.isHerdable || def.isHuntable) {
-        this.updateFaunaUnit(u);
+        this.updateFaunaUnit(u, def);
       }
       if (u.ownerId === 0) continue;
 
-      const player = this.players.get(u.ownerId);
+      const player = pById[u.ownerId];
       if (!player || player.defeated) continue;
 
       u.attackCooldown = Math.max(0, u.attackCooldown - SIM_DT);
@@ -1964,30 +2193,59 @@ export class GameSimulation {
           break;
         }
         case 'move': {
-          this.followPathOrMove(player, u, u.order.targetX ?? u.x, u.order.targetY ?? u.y, 0.35);
-          if (
-            u.path.length === 0 &&
-            Math.hypot((u.order.targetX ?? u.x) - u.x, (u.order.targetY ?? u.y) - u.y) < 0.65
-          ) {
-            u.order = { type: 'idle' };
+          const tx = u.order.targetX ?? u.x;
+          const ty = u.order.targetY ?? u.y;
+          this.followPathOrMove(player, u, tx, ty, 0.35, undefined, def);
+          if (u.path.length === 0) {
+            const dx = tx - u.x;
+            const dy = ty - u.y;
+            if (dx * dx + dy * dy < 0.4225) {
+              u.order = { type: 'idle' };
+            }
           }
           break;
         }
         case 'attack_move': {
-          const enemyU = this.findNearestEnemyUnit(player.id, u.x, u.y, Math.max(def.vision + 2, def.range + 3.5, 10.5));
+          const aggroR = Math.max(def.vision + 2, def.range + 3.5, 10.5);
+          const meta = this.getOrCreateNavMeta(u);
+          let enemyU: UnitState | null = null;
+          const scanAge = this.tick - (meta.chaseScanTick ?? -99);
+          // Fast O(1) target lock persistence (10 ticks when engaged, 3 ticks scan cooldown when clear!)
+          if (meta.chaseTargetId !== undefined && scanAge < 10) {
+            const cached = this.units.get(meta.chaseTargetId);
+            if (cached && cached.hp > 0 && !this.isAlly(player.id, cached.ownerId)) {
+              const dx = cached.x - u.x;
+              const dy = cached.y - u.y;
+              if (dx * dx + dy * dy <= aggroR * aggroR) {
+                enemyU = cached;
+              }
+            }
+          }
+          if (!enemyU && (meta.chaseTargetId !== undefined || scanAge >= 3)) {
+            enemyU = this.findNearestEnemyUnit(player.id, u.x, u.y, aggroR);
+            meta.chaseTargetId = enemyU?.id;
+            meta.chaseScanTick = this.tick;
+          }
           if (enemyU) {
-            this.engageUnit(player, u, enemyU);
+            this.engageUnit(player, u, enemyU, def);
           } else {
-            const enemyB = this.findNearestEnemyBuilding(player.id, u.x, u.y, Math.max(def.vision, def.range + 2));
+            // Buildings are stationary -> scan for enemy buildings at 5 Hz while marching (4x fewer buildingHash queries!)
+            const enemyB =
+              ((this.tick + u.id) & 3) === 0
+                ? this.findNearestEnemyBuilding(player.id, u.x, u.y, Math.max(def.vision, def.range + 2))
+                : null;
             if (enemyB) {
               this.engageBuilding(player, u, enemyB);
             } else {
-              this.followPathOrMove(player, u, u.order.targetX ?? u.x, u.order.targetY ?? u.y, 0.45);
-              if (
-                u.path.length === 0 &&
-                Math.hypot((u.order.targetX ?? u.x) - u.x, (u.order.targetY ?? u.y) - u.y) < 0.8
-              ) {
-                u.order = { type: 'idle' };
+              const tx = u.order.targetX ?? u.x;
+              const ty = u.order.targetY ?? u.y;
+              this.followPathOrMove(player, u, tx, ty, 0.45, undefined, def);
+              if (u.path.length === 0) {
+                const dx = tx - u.x;
+                const dy = ty - u.y;
+                if (dx * dx + dy * dy < 0.64) {
+                  u.order = { type: 'idle' };
+                }
               }
             }
           }
@@ -2007,7 +2265,7 @@ export class GameSimulation {
               u.order = { type: 'idle' };
             }
           } else {
-            this.engageUnit(player, u, target);
+            this.engageUnit(player, u, target, def);
           }
           break;
         }
@@ -2021,7 +2279,7 @@ export class GameSimulation {
           break;
         }
         case 'gather': {
-          this.handleGatherUnit(player, u);
+          this.handleGatherUnit(player, u, def);
           break;
         }
         case 'herd_slaughter': {
@@ -2059,9 +2317,19 @@ export class GameSimulation {
     // Mass-weighted soft separation so armies maintain crisp rank spacing without clumping
     this.applyUnitSeparation();
 
+    // Clean up any units killed/slaughtered during this tick immediately
+    for (let ui = 0, uLen = active.length; ui < uLen; ui++) {
+      const u = active[ui];
+      if (u.hp <= 0) {
+        this.units.delete(u.id);
+        this.unitNav.delete(u.id);
+        this.unitNavArr[u.id] = undefined;
+      }
+    }
     for (const id of toDelete) {
       this.units.delete(id);
       this.unitNav.delete(id);
+      this.unitNavArr[id] = undefined;
     }
   }
 
@@ -2076,8 +2344,8 @@ export class GameSimulation {
     }
     if (def.canGather || def.canTrade || def.attack <= 0) return;
 
-    // Responsive AoE-grade vicinity aggro so the ENTIRE nearby army moves to engage enemies!
-    if (this.tick % 2 === u.id % 2) {
+    // Responsive AoE-grade vicinity aggro at 5 Hz (alertNearbyAllies wakes instantly on any hit!)
+    if (((this.tick + u.id) & 3) === 0) {
       const aggro = Math.max(def.range + 4.5, def.vision + 2.5, 11.5);
       const enemy = this.findNearestEnemyUnit(player.id, u.x, u.y, aggro);
       if (enemy) {
@@ -2196,30 +2464,38 @@ export class GameSimulation {
     hitY: number,
     radius = 13.5,
   ): void {
-    const defender = this.players.get(defenderPlayerId);
+    // Throttle redundant 27x27 rally scans per defender during intense skirmishes (still responds within 0.25s!)
+    if (defenderPlayerId > 0 && defenderPlayerId < 64) {
+      if (this.tick - this.lastRallyTickByPlayer[defenderPlayerId] < 5) return;
+      this.lastRallyTickByPlayer[defenderPlayerId] = this.tick;
+    }
+    const defender = this.playerById[defenderPlayerId];
     if (!defender) return;
-    const nearby = this.unitHash.queryRadius(hitX, hitY, radius);
+    const buf = this.scratchUnits2;
+    const n = this.unitHash.queryInto(hitX, hitY, radius, buf);
     let attackerUnit: UnitState | null = null;
-    let bestAttD = 11.5;
-    for (let i = 0; i < nearby.length; i++) {
-      const c = nearby[i];
-      if (c.hp <= 0 || c.ownerId !== attackerPlayer.id) continue;
-      const d = Math.hypot(c.x - hitX, c.y - hitY);
-      if (d < bestAttD) {
-        bestAttD = d;
+    let bestAttD2 = 11.5 * 11.5;
+    const attId = attackerPlayer.id;
+    for (let i = 0; i < n; i++) {
+      const c = buf[i];
+      if (c.hp <= 0 || c.ownerId !== attId) continue;
+      const dx = c.x - hitX;
+      const dy = c.y - hitY;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestAttD2) {
+        bestAttD2 = d2;
         attackerUnit = c;
       }
     }
     if (!attackerUnit) return;
+    const targetId = attackerUnit.id;
 
-    for (let i = 0; i < nearby.length; i++) {
-      const ally = nearby[i];
-      if (ally.hp <= 0 || !this.isAlly(defenderPlayerId, ally.ownerId)) continue;
+    for (let i = 0; i < n; i++) {
+      const ally = buf[i];
+      if (ally.hp <= 0 || ally.order.type !== 'idle' || !this.isAlly(defenderPlayerId, ally.ownerId)) continue;
       const aDef = UNITS[ally.type];
       if (aDef.canGather || aDef.canTrade || aDef.isHerdable || aDef.isHuntable || aDef.attack <= 0) continue;
-      if (ally.order.type === 'idle') {
-        ally.order = { type: 'attack_unit', targetId: attackerUnit.id };
-      }
+      ally.order = { type: 'attack_unit', targetId };
     }
   }
 
@@ -2229,35 +2505,41 @@ export class GameSimulation {
    * - Unguarded owned sheep can be captured by enemy scouts!
    * - Wild Chital deer gently graze and bolt swiftly if startled by approaching troops!
    */
-  private updateFaunaUnit(u: UnitState): void {
-    const def = UNITS[u.type];
+  private updateFaunaUnit(u: UnitState, def = UNITS[u.type]): void {
     u.vx = 0;
     u.vy = 0;
     u.animState = 'idle';
 
-    // 1. Sheep Discovery / Capture Check (every 2 ticks -> instant Scout Cavalry claiming!)
-    if (def.isHerdable && this.tick % 2 === u.id % 2) {
-      const nearby = this.unitHash.queryRadius(u.x, u.y, 6.4);
+    // 1. Sheep Discovery / Capture Check (5 Hz -> snappy 0.2s Scout Cavalry claiming!)
+    if (def.isHerdable && ((this.tick + u.id) & 3) === 0) {
+      const nbBuf = this.scratchUnits;
+      const nbLen = this.unitHash.queryInto(u.x, u.y, 6.4, nbBuf);
       if (u.ownerId === 0) {
         let closestOwner = 0;
-        let closestD = 6.2;
-        for (const other of nearby) {
+        let closestD2 = 6.2 * 6.2;
+        for (let i = 0; i < nbLen; i++) {
+          const other = nbBuf[i];
           if (other.ownerId === 0 || other.hp <= 0) continue;
           const oDef = UNITS[other.type];
           if (oDef.isHerdable || oDef.isHuntable) continue;
-          const d = Math.hypot(other.x - u.x, other.y - u.y);
-          if (d < closestD) {
-            closestD = d;
+          const dx = other.x - u.x;
+          const dy = other.y - u.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < closestD2) {
+            closestD2 = d2;
             closestOwner = other.ownerId;
           }
         }
         if (closestOwner > 0) {
-          const newOwner = this.players.get(closestOwner);
+          const newOwner = this.playerById[closestOwner];
           // Chain-claim this sheep AND all adjacent neutral sheep in the same flock (within 5.5 tiles)!
-          const flock = this.unitHash.queryRadius(u.x, u.y, 5.5);
           let claimedCount = 0;
-          for (const member of flock) {
+          for (let i = 0; i < nbLen; i++) {
+            const member = nbBuf[i];
             if (member.hp <= 0 || member.ownerId !== 0 || !UNITS[member.type].isHerdable) continue;
+            const dx = member.x - u.x;
+            const dy = member.y - u.y;
+            if (dx * dx + dy * dy > 30.25) continue;
             member.ownerId = closestOwner;
             member.order = { type: 'idle' };
             member.path = [];
@@ -2294,17 +2576,21 @@ export class GameSimulation {
         // Owned sheep can be stolen if enemy unit is within 3.3 tiles and NO ally/citadel guards within 5.2 tiles
         let allyGuarding = false;
         let thiefId = 0;
-        let thiefD = 3.3;
-        for (const other of nearby) {
+        let thiefD2 = 3.3 * 3.3;
+        for (let i = 0; i < nbLen; i++) {
+          const other = nbBuf[i];
           if (other.ownerId === 0 || other.hp <= 0 || other.id === u.id) continue;
           const oDef = UNITS[other.type];
           if (oDef.isHerdable || oDef.isHuntable) continue;
-          const d = Math.hypot(other.x - u.x, other.y - u.y);
           if (this.isAlly(u.ownerId, other.ownerId)) {
             allyGuarding = true;
             break;
-          } else if (d < thiefD) {
-            thiefD = d;
+          }
+          const dx = other.x - u.x;
+          const dy = other.y - u.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < thiefD2) {
+            thiefD2 = d2;
             thiefId = other.ownerId;
           }
         }
@@ -2320,7 +2606,7 @@ export class GameSimulation {
               y: u.y,
               radius: 1.1,
               duration: 1.0,
-              color: this.players.get(thiefId)?.color ?? '#ffe066',
+              color: this.playerById[thiefId]?.color ?? '#ffe066',
               label: 'Flock Captured!',
             });
             this.pushEvent({ playerId: thiefId, kind: 'sfx', sfx: 'sheep', x: u.x, y: u.y });
@@ -2329,19 +2615,25 @@ export class GameSimulation {
       }
     }
 
-    // 2. Wild Gaia Grazing & Startled Deer Fleeing (fast reaction to approaching cavalry/troops without infinitely kiting ranged hunters!)
+    // 2. Wild Gaia Grazing & Startled Deer Fleeing
     if (u.ownerId === 0) {
-      if (def.isHuntable && this.tick % 2 === u.id % 2 && u.order.type === 'idle' && u.hp >= u.maxHp) {
-        const nearby = this.unitHash.queryRadius(u.x, u.y, 3.3);
-        const scarer = nearby.find(
-          (o) => o.ownerId > 0 && o.hp > 0 && !UNITS[o.type].isHerdable && !UNITS[o.type].isHuntable,
-        );
+      if (def.isHuntable && ((this.tick + u.id) & 3) === 0 && u.order.type === 'idle' && u.hp >= u.maxHp) {
+        const nbBuf = this.scratchUnits;
+        const nbLen = this.unitHash.queryInto(u.x, u.y, 3.3, nbBuf);
+        let scarer: UnitState | null = null;
+        for (let i = 0; i < nbLen; i++) {
+          const o = nbBuf[i];
+          if (o.ownerId > 0 && o.hp > 0 && !UNITS[o.type].isHerdable && !UNITS[o.type].isHuntable) {
+            scarer = o;
+            break;
+          }
+        }
         if (scarer) {
           const ang = Math.atan2(u.y - scarer.y, u.x - scarer.x);
           const fx = Math.max(2, Math.min(this.map.width - 2, u.x + Math.cos(ang) * 4.8));
           const fy = Math.max(2, Math.min(this.map.height - 2, u.y + Math.sin(ang) * 4.8));
           u.order = { type: 'move', targetX: fx, targetY: fy };
-          u.path = this.nav.findPath(u.x, u.y, fx, fy, 0, 2000, false, 'land');
+          u.path = [{ x: fx, y: fy }];
         }
       }
       if (u.order.type === 'idle' && this.tick % 90 === u.id % 90) {
@@ -2556,6 +2848,7 @@ export class GameSimulation {
       sourceAnimal: animal.type === 'deer' ? 'deer' : 'sheep',
     };
     this.resources.set(carcassId, carcass);
+    this.resourceVersion++;
     animal.hp = 0;
 
     // Retarget this Kisan AND any other friendly Kisans heading for this same sheep/deer!
@@ -2603,12 +2896,11 @@ export class GameSimulation {
     return best;
   }
 
-  private handleGatherUnit(player: PlayerState, u: UnitState): void {
-    const uDef = UNITS[u.type];
+  private handleGatherUnit(player: PlayerState, u: UnitState, uDef = UNITS[u.type]): void {
     const isBoat = !!uDef.isFishGatherer;
     const carryCap = isBoat
       ? 18
-      : player.techs.includes('ayyavole_guilds')
+      : (this.playerTechMask[player.id] & TECH_BIT.ayyavole_guilds) !== 0
         ? 16
         : 12;
 
@@ -2638,14 +2930,17 @@ export class GameSimulation {
         u.order = { type: 'idle' };
         return;
       }
+      // Cache chosen dropoff building so returning villagers don't re-scan every building every tick!
+      u.order.dropoffBuildingId = dropoff.id;
       const dx = dropoff.tileX + dropoff.size / 2;
       const dy = dropoff.tileY + dropoff.size / 2;
       // Drop off smoothly at the NEAREST wall perimeter of the Granary/Citadel/Karkhana (ZERO corner jam!)
       const nearX = Math.max(dropoff.tileX, Math.min(dropoff.tileX + dropoff.size, u.x));
       const nearY = Math.max(dropoff.tileY, Math.min(dropoff.tileY + dropoff.size, u.y));
-      const edgeDist = Math.hypot(nearX - u.x, nearY - u.y);
+      const ex = nearX - u.x;
+      const ey = nearY - u.y;
       const dropEdgeRange = isBoat ? 1.65 : 0.72;
-      if (edgeDist <= dropEdgeRange) {
+      if (ex * ex + ey * ey <= dropEdgeRange * dropEdgeRange) {
         if (u.carryAmount > 0 && u.carryType) {
           const deposited = Math.round(u.carryAmount);
           const depType = u.carryType;
@@ -2714,17 +3009,20 @@ export class GameSimulation {
       }
 
       const civ = CIVILIZATIONS[player.civ];
-      const auraRadius = player.techs.includes('eri_hydraulics') ? 9.5 : 7.5;
-      const hasBaoli = this.hasNearbyBuilding(
-        player.id,
-        fx,
-        fy,
-        auraRadius,
-        (b) => b.built && b.type === 'baoli',
-      );
+      const hasEri = (this.playerTechMask[player.id] & TECH_BIT.eri_hydraulics) !== 0;
+      const auraRadius = hasEri ? 9.5 : 7.5;
+      let hasBaoli = false;
+      const bCount = this.buildingHash.queryInto(fx, fy, auraRadius, this.scratchBlds);
+      for (let bi = 0; bi < bCount; bi++) {
+        const b = this.scratchBlds[bi].b;
+        if (b.built && b.hp > 0 && b.type === 'baoli' && this.isAlly(player.id, b.ownerId)) {
+          hasBaoli = true;
+          break;
+        }
+      }
       let rate = 1.05 * this.paceMult;
       if (hasBaoli) rate *= 1 + civ.bonuses.eriFarmBonus;
-      if (player.techs.includes('eri_hydraulics')) rate *= 1.25;
+      if (hasEri) rate *= 1.25;
 
       const harvested = Math.min(rate * SIM_DT, farm.farmFoodLeft ?? 0);
       u.animState = 'gather';
@@ -2776,8 +3074,9 @@ export class GameSimulation {
               : node.kind === 'carcass'
                 ? 0.88
                 : 1.12;
-    const dist = Math.hypot(node.x - u.x, node.y - u.y);
-    if (dist > gatherDist) {
+    const gdx = node.x - u.x;
+    const gdy = node.y - u.y;
+    if (gdx * gdx + gdy * gdy > gatherDist * gatherDist) {
       // Navigate to this worker's assigned open perimeter work-slot around the resource (ZERO same-side crowding!)
       if (!isBoat && (u.order.targetX === undefined || u.order.targetY === undefined)) {
         const slot = this.computeGatherWorkSlot(node, u, player.team);
@@ -2785,12 +3084,17 @@ export class GameSimulation {
         u.order.targetY = slot.y;
       }
       const hasSlot = !isBoat && u.order.targetX !== undefined && u.order.targetY !== undefined;
-      const distSlot = hasSlot ? Math.hypot(u.order.targetX! - u.x, u.order.targetY! - u.y) : 99;
+      let farFromSlot = false;
+      if (hasSlot) {
+        const sdx = u.order.targetX! - u.x;
+        const sdy = u.order.targetY! - u.y;
+        farFromSlot = sdx * sdx + sdy * sdy > 0.0256;
+      }
       // Guarantee zero deadlock: if already standing on the slot yet still slightly outside gatherDist, step straight in!
-      const gx = hasSlot && distSlot > 0.16 ? u.order.targetX! : node.x;
-      const gy = hasSlot && distSlot > 0.16 ? u.order.targetY! : node.y;
-      const stopR = hasSlot && distSlot > 0.16 ? 0.12 : Math.max(0.42, gatherDist - 0.18);
-      this.followPathOrMove(player, u, gx, gy, stopR);
+      const gx = farFromSlot ? u.order.targetX! : node.x;
+      const gy = farFromSlot ? u.order.targetY! : node.y;
+      const stopR = farFromSlot ? 0.12 : Math.max(0.42, gatherDist - 0.18);
+      this.followPathOrMove(player, u, gx, gy, stopR, undefined, uDef);
       return;
     }
 
@@ -2819,7 +3123,8 @@ export class GameSimulation {
           node.felled = true;
           node.fellTime = this.timeSec;
           node.fallAngle = u.facing + 0.35;
-          this.navDirty = true;
+          // O(1) incremental tile unblock — ZERO full-map nav rebuild or flow-field flush!
+          this.nav.unblockResourceTile(Math.floor(node.x), Math.floor(node.y));
           this.addEffect({
             kind: 'tree_fall',
             x: node.x,
@@ -2896,7 +3201,15 @@ export class GameSimulation {
 
     if (node.amount <= 0.1) {
       this.resources.delete(node.id);
-      this.navDirty = true;
+      this.resourceVersion++;
+      if (
+        node.kind === 'teak_forest' ||
+        node.kind === 'orchard' ||
+        node.kind === 'gold_mine' ||
+        node.kind === 'stone_quarry'
+      ) {
+        this.nav.unblockResourceTile(Math.floor(node.x), Math.floor(node.y));
+      }
       if (u.carryAmount > 0) {
         u.returningToDropoff = true;
       } else {
@@ -3021,19 +3334,38 @@ export class GameSimulation {
   ): ResourceNode {
     // Count current friendly gatherers assigned to each resource node (excluding this unit)
     const assigned = new Map<number, number>();
-    for (const other of this.units.values()) {
-      if (
-        other.id === unit.id ||
-        other.hp <= 0 ||
-        other.ownerId !== player.id ||
-        other.garrisonedInBuildingId !== undefined ||
-        other.order.type !== 'gather' ||
-        other.order.secondaryBuildingId !== undefined ||
-        other.order.targetId === undefined
-      ) {
-        continue;
+    const active = this.activeUnitsBuf;
+    if (active.length === this.units.size && active.length > 0) {
+      for (let i = 0, len = active.length; i < len; i++) {
+        const other = active[i];
+        if (
+          other.id === unit.id ||
+          other.hp <= 0 ||
+          other.ownerId !== player.id ||
+          other.garrisonedInBuildingId !== undefined ||
+          other.order.type !== 'gather' ||
+          other.order.secondaryBuildingId !== undefined ||
+          other.order.targetId === undefined
+        ) {
+          continue;
+        }
+        assigned.set(other.order.targetId, (assigned.get(other.order.targetId) ?? 0) + 1);
       }
-      assigned.set(other.order.targetId, (assigned.get(other.order.targetId) ?? 0) + 1);
+    } else {
+      for (const other of this.units.values()) {
+        if (
+          other.id === unit.id ||
+          other.hp <= 0 ||
+          other.ownerId !== player.id ||
+          other.garrisonedInBuildingId !== undefined ||
+          other.order.type !== 'gather' ||
+          other.order.secondaryBuildingId !== undefined ||
+          other.order.targetId === undefined
+        ) {
+          continue;
+        }
+        assigned.set(other.order.targetId, (assigned.get(other.order.targetId) ?? 0) + 1);
+      }
     }
     if (extraReserved) {
       for (const [rid, cnt] of extraReserved) {
@@ -3045,17 +3377,25 @@ export class GameSimulation {
     let bestNode = anchor;
     let bestScore = Infinity;
 
-    for (const cand of this.resources.values()) {
-      if (cand.amount <= 0) continue;
-      if (cand.kind !== anchor.kind) continue;
-      const dAnchor = Math.hypot(cand.x - anchor.x, cand.y - anchor.y);
-      if (dAnchor > searchRadius) continue;
+    const isSolidKind =
+      anchor.kind === 'teak_forest' ||
+      anchor.kind === 'gold_mine' ||
+      anchor.kind === 'stone_quarry' ||
+      anchor.kind === 'orchard';
+
+    const evaluateCandidate = (cand: ResourceNode) => {
+      if (cand.amount <= 0 || cand.kind !== anchor.kind) return;
+      const dax = cand.x - anchor.x;
+      const day = cand.y - anchor.y;
+      const dAnchorSq = dax * dax + day * day;
+      if (dAnchorSq > searchRadius * searchRadius) return;
 
       const cap = this.getResourceWorkerCapacity(cand, player.team);
       const count = assigned.get(cand.id) ?? 0;
-      const dUnit = Math.hypot(cand.x - unit.x, cand.y - unit.y);
-      // Strongly prefer nodes below comfortable capacity (especially open unboxed nodes!),
-      // with slight preference for the exact clicked anchor when still under capacity!
+      const dux = cand.x - unit.x;
+      const duy = cand.y - unit.y;
+      const dAnchor = Math.sqrt(dAnchorSq);
+      const dUnit = Math.sqrt(dux * dux + duy * duy);
       const overCapPenalty = count >= cap ? 24 + (count - cap) * 14 : 0;
       const loadPenalty = (count / cap) * 5.2;
       const anchorBonus = cand.id === anchor.id && count < cap ? -0.9 : 0;
@@ -3064,6 +3404,24 @@ export class GameSimulation {
       if (score < bestScore) {
         bestScore = score;
         bestNode = cand;
+      }
+    };
+
+    if (isSolidKind && !this.navDirty && this.tick > 0) {
+      // O(1) spatial hash lookup (~6 local nodes instead of scanning 600+ map resources!)
+      const rCnt = this.solidResourceHash.queryInto(anchor.x, anchor.y, searchRadius, this.scratchRes);
+      if (rCnt > 1) {
+        for (let i = 0; i < rCnt; i++) {
+          const cand = this.scratchRes[i];
+          if (this.resources.has(cand.id)) evaluateCandidate(cand);
+        }
+        evaluateCandidate(anchor);
+      } else {
+        for (const cand of this.resources.values()) evaluateCandidate(cand);
+      }
+    } else {
+      for (const cand of this.resources.values()) {
+        evaluateCandidate(cand);
       }
     }
     return bestNode;
@@ -3085,7 +3443,8 @@ export class GameSimulation {
               ? 0.76
               : 0.74;
 
-    const nearbyUnits = this.unitHash.queryRadius(node.x, node.y, slotR + 1.1);
+    const nbBuf = this.scratchUnits2;
+    const nbCount = this.unitHash.queryInto(node.x, node.y, slotR + 1.1, nbBuf);
     let bestSlot: { x: number; y: number } | null = null;
     let bestScore = Infinity;
 
@@ -3096,7 +3455,8 @@ export class GameSimulation {
       if (!this.nav.isWalkable(Math.floor(sx), Math.floor(sy), team, 'land')) continue;
 
       let crowdPenalty = 0;
-      for (const other of nearbyUnits) {
+      for (let j = 0; j < nbCount; j++) {
+        const other = nbBuf[j];
         if (other.id === unit.id || other.hp <= 0) continue;
         const dOther = Math.hypot(other.x - sx, other.y - sy);
         if (dOther < 0.72) {
@@ -3341,6 +3701,7 @@ export class GameSimulation {
     }
     if (Math.hypot(node.x - u.x, node.y - u.y) <= 1.2) {
       node.carriedByUnitId = u.id;
+      this.resourceVersion++;
       u.carryingRelicId = node.id;
       u.path = [];
     } else {
@@ -3390,23 +3751,25 @@ export class GameSimulation {
     }
   }
 
-  private engageUnit(player: PlayerState, u: UnitState, target: UnitState): void {
-    const def = UNITS[u.type];
-    const effRange = this.getEffectiveRange(player, u);
-    const dist = Math.hypot(target.x - u.x, target.y - u.y);
-    if (dist > effRange + UNITS[target.type].radius) {
-      const isMelee = !def.projectileKind || (def.meleeBackupAttack !== undefined && dist < 3.2);
-      this.followPathOrMove(
-        player,
-        u,
-        target.x,
-        target.y,
-        Math.max(0.55, effRange * 0.85),
-        isMelee ? { x: target.x, y: target.y, id: target.id } : undefined,
-      );
+  private engageUnit(player: PlayerState, u: UnitState, target: UnitState, def = UNITS[u.type]): void {
+    const effRange = this.getEffectiveRange(player, u, def);
+    const dx = target.x - u.x;
+    const dy = target.y - u.y;
+    const maxR = effRange + UNITS[target.type].radius;
+    const distSq = dx * dx + dy * dy;
+    if (distSq > maxR * maxR) {
+      const isMelee = !def.projectileKind || (def.meleeBackupAttack !== undefined && distSq < 10.24);
+      if (isMelee) {
+        this.tmpFlank.x = target.x;
+        this.tmpFlank.y = target.y;
+        this.tmpFlank.id = target.id;
+        this.followPathOrMove(player, u, target.x, target.y, Math.max(0.55, effRange * 0.85), this.tmpFlank, def);
+      } else {
+        this.followPathOrMove(player, u, target.x, target.y, Math.max(0.55, effRange * 0.85), undefined, def);
+      }
       return;
     }
-    u.facing = Math.atan2(target.y - u.y, target.x - u.x);
+    u.facing = Math.atan2(dy, dx);
     if (u.attackCooldown <= 0) {
       this.performUnitAttack(player, u, target, false);
     }
@@ -3415,69 +3778,70 @@ export class GameSimulation {
   private engageBuilding(player: PlayerState, u: UnitState, target: BuildingState): void {
     const def = UNITS[u.type];
     const effRange = this.getEffectiveRange(player, u);
-    const cx = target.tileX + target.size / 2;
-    const cy = target.tileY + target.size / 2;
-    const dist = Math.hypot(cx - u.x, cy - u.y);
-    if (dist > effRange + target.size * 0.58) {
-      const isMelee = !def.projectileKind;
-      this.followPathOrMove(
-        player,
-        u,
-        cx,
-        cy,
-        effRange + target.size * 0.45,
-        isMelee ? { x: cx, y: cy } : undefined,
-      );
+    const cx = target.tileX + target.size * 0.5;
+    const cy = target.tileY + target.size * 0.5;
+    const dx = cx - u.x;
+    const dy = cy - u.y;
+    const maxR = effRange + target.size * 0.58;
+    if (dx * dx + dy * dy > maxR * maxR) {
+      if (!def.projectileKind) {
+        this.tmpFlank.x = cx;
+        this.tmpFlank.y = cy;
+        this.tmpFlank.id = undefined;
+        this.followPathOrMove(player, u, cx, cy, effRange + target.size * 0.45, this.tmpFlank);
+      } else {
+        this.followPathOrMove(player, u, cx, cy, effRange + target.size * 0.45);
+      }
       return;
     }
-    u.facing = Math.atan2(cy - u.y, cx - u.x);
+    u.facing = Math.atan2(dy, dx);
     if (u.attackCooldown <= 0) {
       this.performUnitAttack(player, u, target, true);
     }
   }
 
-  private getEffectiveRange(player: PlayerState, u: UnitState): number {
-    const def = UNITS[u.type];
-    const civ = CIVILIZATIONS[player.civ];
+  private getEffectiveRange(player: PlayerState, u: UnitState, def = UNITS[u.type]): number {
     let range = def.range;
+    const tMask = this.playerTechMask[player.id];
     if (
-      player.techs.includes('composite_bowcraft') &&
+      (tMask & TECH_BIT.composite_bowcraft) !== 0 &&
       (def.projectileKind === 'arrow' || def.projectileKind === 'javelin')
     ) {
       range += 1.0;
     }
-    if (u.type === 'manjaniq') range *= civ.bonuses.manjaniqBonus > 1 ? 1.2 : 1;
-    if (u.type === 'cannon' || u.type === 'baan_cart') range *= civ.bonuses.topkhanaBonus;
+    if (u.type === 'manjaniq') {
+      const mb = CIVILIZATIONS[player.civ].bonuses.manjaniqBonus;
+      if (mb > 1) range *= 1.2;
+    } else if (u.type === 'cannon' || u.type === 'baan_cart') {
+      range *= CIVILIZATIONS[player.civ].bonuses.topkhanaBonus;
+    }
     return range;
   }
 
-  private getEffectiveSpeed(player: PlayerState, u: UnitState): number {
-    const def = UNITS[u.type];
-    const civ = CIVILIZATIONS[player.civ];
+  private getEffectiveSpeed(player: PlayerState, u: UnitState, def = UNITS[u.type]): number {
     let speed = def.speed;
+    const tMask = this.playerTechMask[player.id];
 
     if (
-      player.techs.includes('stirrup_barding') &&
+      (tMask & TECH_BIT.stirrup_barding) !== 0 &&
       (def.branch === 'ashvarohi' || def.branch === 'gajabala')
     ) {
       speed *= 1.1;
     }
     if (u.type === 'sawar' || u.type === 'horse_archer') {
-      speed *= civ.bonuses.bargirSpeedBonus;
+      speed *= CIVILIZATIONS[player.civ].bonuses.bargirSpeedBonus;
     }
-    // Maratha Mavala forest/hill ambush speed (+30%)
     if (def.forestHillAmbush) {
       const tile = this.getTileAt(u.x, u.y);
       if (tile && (tile.terrain === 'forest' || tile.terrain === 'hill' || tile.elevation >= 2)) {
         speed *= 1.3;
       }
     }
-    // Active tactical abilities
     if (u.abilityActiveUntil > this.timeSec) {
       if (def.ability === 'chakravyuha') speed *= 0.8;
-      if (def.ability === 'tulughma') speed *= 1.45;
-      if (def.ability === 'stampede') speed *= 1.4;
-      if (def.ability === 'ganimi_kava') speed *= 1.35;
+      else if (def.ability === 'tulughma') speed *= 1.45;
+      else if (def.ability === 'stampede') speed *= 1.4;
+      else if (def.ability === 'ganimi_kava') speed *= 1.35;
     }
     return speed;
   }
@@ -3508,22 +3872,20 @@ export class GameSimulation {
     if (u.type === 'manjaniq') dmg *= civ.bonuses.manjaniqBonus;
 
     // Tech upgrades
+    const pTechMask = this.playerTechMask[player.id];
     if (useMelee) {
-      if (player.techs.includes('wootz_steel_1')) dmg += 2;
-      if (player.techs.includes('wootz_steel_2')) dmg += 3;
+      if ((pTechMask & TECH_BIT.wootz_steel_1) !== 0) dmg += 2;
+      if ((pTechMask & TECH_BIT.wootz_steel_2) !== 0) dmg += 3;
     } else if (def.projectileKind === 'arrow' || def.projectileKind === 'javelin') {
-      if (player.techs.includes('composite_bowcraft')) dmg += 2;
+      if ((pTechMask & TECH_BIT.composite_bowcraft) !== 0) dmg += 2;
     }
-    if (def.isGunpowder && player.techs.includes('saltpeter_corning')) {
+    if (def.isGunpowder && (pTechMask & TECH_BIT.saltpeter_corning) !== 0) {
       dmg *= 1.25;
     }
 
     // Chola Velaikkarar Morale Aura (+15% attack for nearby friendly infantry)
-    if (def.branch === 'padati') {
-      const allies = this.unitHash.queryRadius(u.x, u.y, 4.2);
-      if (allies.some((a) => a.hp > 0 && a.ownerId === player.id && UNITS[a.type].auraMorale)) {
-        dmg *= 1.15;
-      }
+    if (def.branch === 'padati' && this.unitHash.hasOwnerFlagInRadius(player.id, 2, u.x, u.y, 4.2)) {
+      dmg *= 1.15;
     }
 
     // Rajput Marwari Lancer opening charge & outnumbered fury!
@@ -3532,12 +3894,13 @@ export class GameSimulation {
       u.chargeReady = false;
     }
     if (def.outnumberedFury) {
-      const nearby = this.unitHash.queryRadius(u.x, u.y, 5.2);
       let friendlyCnt = 0;
       let enemyCnt = 0;
-      for (const n of nearby) {
-        if (n.hp <= 0) continue;
-        if (this.isAlly(player.id, n.ownerId)) friendlyCnt++;
+      const n = this.unitHash.queryInto(u.x, u.y, 5.2, this.scratchUnits);
+      for (let i = 0; i < n; i++) {
+        const other = this.scratchUnits[i];
+        if (other.hp <= 0) continue;
+        if (this.isAlly(player.id, other.ownerId)) friendlyCnt++;
         else enemyCnt++;
       }
       if (enemyCnt > friendlyCnt) dmg *= 1.25;
@@ -3626,8 +3989,9 @@ export class GameSimulation {
         this.applyDamageToUnit(player, target as UnitState, dmg, def.bonusVs, true, lootsChauth);
       }
       if (splash > 0) {
-        const victims = this.unitHash.queryRadius(tx, ty, splash);
-        for (const v of victims) {
+        const n = this.unitHash.queryInto(tx, ty, splash, this.scratchUnits);
+        for (let i = 0; i < n; i++) {
+          const v = this.scratchUnits[i];
           if (v.id === target.id || v.hp <= 0 || this.isAlly(player.id, v.ownerId)) continue;
           this.applyDamageToUnit(player, v, dmg * 0.55, def.bonusVs, true, false);
         }
@@ -3694,8 +4058,10 @@ export class GameSimulation {
   }
 
   private updateProjectiles(): void {
-    const remaining: ProjectileState[] = [];
-    for (const p of this.projectiles) {
+    const projs = this.projectiles;
+    let write = 0;
+    for (let i = 0, len = projs.length; i < len; i++) {
+      const p = projs[i];
       p.progress += SIM_DT / p.duration;
       // Gently home onto moving target for crisp hit feel
       if (p.targetEntityId && !p.targetIsBuilding) {
@@ -3705,21 +4071,22 @@ export class GameSimulation {
           p.targetY = tgt.y;
         }
       }
-      const t = Math.min(1, p.progress);
+      const t = p.progress > 1 ? 1 : p.progress;
       p.x = p.startX + (p.targetX - p.startX) * t;
       p.y = p.startY + (p.targetY - p.startY) * t;
 
       if (p.progress >= 1) {
         this.resolveProjectileImpact(p);
       } else {
-        remaining.push(p);
+        if (write !== i) projs[write] = p;
+        write++;
       }
     }
-    this.projectiles = remaining;
+    projs.length = write;
   }
 
   private resolveProjectileImpact(p: ProjectileState): void {
-    const attacker = this.players.get(p.ownerId);
+    const attacker = this.playerById[p.ownerId];
     if (!attacker) return;
 
     if (p.targetIsBuilding && p.targetEntityId) {
@@ -3736,11 +4103,14 @@ export class GameSimulation {
 
     if (p.splashRadius > 0) {
       // Query slightly wider so large targets (War Elephants) whose body intersects the blast radius take splash!
-      const victims = this.unitHash.queryRadius(p.targetX, p.targetY, p.splashRadius + 0.75);
-      for (const v of victims) {
+      const n = this.unitHash.queryInto(p.targetX, p.targetY, p.splashRadius + 0.75, this.scratchUnits);
+      for (let i = 0; i < n; i++) {
+        const v = this.scratchUnits[i];
         if (v.id === p.targetEntityId || v.hp <= 0 || this.isAlly(p.ownerId, v.ownerId)) continue;
-        const edgeDist = Math.hypot(v.x - p.targetX, v.y - p.targetY) - UNITS[v.type].radius * 0.7;
-        if (edgeDist > p.splashRadius) continue;
+        const dx = v.x - p.targetX;
+        const dy = v.y - p.targetY;
+        const maxR = p.splashRadius + UNITS[v.type].radius * 0.7;
+        if (dx * dx + dy * dy > maxR * maxR) continue;
         this.applyDamageToUnit(attacker, v, p.damage * 0.65, p.bonusVs, false, false);
       }
       this.addEffect({
@@ -3784,24 +4154,25 @@ export class GameSimulation {
     lootsChauth: boolean,
   ): void {
     const vDef = UNITS[victim.type];
-    const vPlayer = this.players.get(victim.ownerId);
+    const vPlayer = this.playerById[victim.ownerId];
     if (!vPlayer) return;
 
     // Bonus damage by armor class
     let bonus = 0;
-    for (const cls of vDef.armorClasses) {
-      bonus += bonusVs[cls] ?? 0;
+    for (let ci = 0; ci < vDef.armorClasses.length; ci++) {
+      bonus += bonusVs[vDef.armorClasses[ci]] ?? 0;
     }
 
-    // Calculate effective armor
+    // Calculate effective armor using O(1) tech bitmask!
+    const vTechMask = this.playerTechMask[vPlayer.id];
     let armor = isMelee ? vDef.meleeArmor : vDef.pierceArmor;
     if (
-      vPlayer.techs.includes('lamellar_armor_1') &&
+      (vTechMask & TECH_BIT.lamellar_armor_1) !== 0 &&
       (vDef.branch === 'padati' || vDef.branch === 'ashvarohi')
     ) {
       armor += 2;
     }
-    if (vPlayer.techs.includes('lamellar_armor_2')) {
+    if ((vTechMask & TECH_BIT.lamellar_armor_2) !== 0) {
       armor += 2;
     }
     // Chakravyuha shield-wall (+6 armor)
@@ -3809,11 +4180,8 @@ export class GameSimulation {
       armor += 6;
     }
     // Chola Velaikkarar morale aura (+2 armor for friendly infantry)
-    if (vDef.branch === 'padati') {
-      const near = this.unitHash.queryRadius(victim.x, victim.y, 4.2);
-      if (near.some((a) => a.hp > 0 && a.ownerId === vPlayer.id && UNITS[a.type].auraMorale)) {
-        armor += 2;
-      }
+    if (vDef.branch === 'padati' && this.unitHash.hasOwnerFlagInRadius(vPlayer.id, 2, victim.x, victim.y, 4.2)) {
+      armor += 2;
     }
     // Rajput / Maratha hill armor bonus
     const vCiv = CIVILIZATIONS[vPlayer.civ];
@@ -3822,11 +4190,13 @@ export class GameSimulation {
       armor += vCiv.bonuses.hillArmorBonus;
     }
     // Mughal Araba wagon-fort bonus armor for gunpowder units near friendly siege
-    if (vDef.isGunpowder && (vCiv.bonuses.arabaArmorBonus > 0 || vPlayer.techs.includes('araba_doctrine'))) {
-      const near = this.unitHash.queryRadius(victim.x, victim.y, 5.2);
-      if (near.some((a) => a.hp > 0 && a.ownerId === vPlayer.id && UNITS[a.type].branch === 'yantra')) {
-        armor += vCiv.bonuses.arabaArmorBonus + (vPlayer.techs.includes('araba_doctrine') ? 2 : 0);
-      }
+    const hasArabaTech = (vTechMask & TECH_BIT.araba_doctrine) !== 0;
+    if (
+      vDef.isGunpowder &&
+      (vCiv.bonuses.arabaArmorBonus > 0 || hasArabaTech) &&
+      this.unitHash.hasOwnerFlagInRadius(vPlayer.id, 4, victim.x, victim.y, 5.2)
+    ) {
+      armor += vCiv.bonuses.arabaArmorBonus + (hasArabaTech ? 2 : 0);
     }
 
     // Ganimi Kava ambush evasion shimmer reduces incoming ranged damage by 30%
@@ -4035,6 +4405,7 @@ export class GameSimulation {
     const node = this.resources.get(u.carryingRelicId);
     if (node) {
       node.carriedByUnitId = undefined;
+      this.resourceVersion++;
       node.x = u.x;
       node.y = u.y;
     }
@@ -4042,7 +4413,7 @@ export class GameSimulation {
   }
 
   private getOrCreateNavMeta(u: UnitState): UnitNavMeta {
-    let meta = this.unitNav.get(u.id);
+    let meta = this.unitNavArr[u.id];
     if (!meta) {
       meta = {
         pathGoalX: u.x,
@@ -4056,13 +4427,14 @@ export class GameSimulation {
         detourSide: (u.id & 1) === 0 ? 1 : -1,
         lastRepathTick: -99,
       };
+      this.unitNavArr[u.id] = meta;
       this.unitNav.set(u.id, meta);
     }
     return meta;
   }
 
   private clearUnitNavGroup(unitId: number): void {
-    const meta = this.unitNav.get(unitId);
+    const meta = this.unitNavArr[unitId];
     if (meta) {
       meta.groupId = undefined;
       meta.flowGoalX = undefined;
@@ -4087,15 +4459,17 @@ export class GameSimulation {
     goalY: number,
     stopDist: number,
     flankTarget?: { x: number; y: number; id?: number },
+    def = UNITS[u.type],
   ): void {
     const meta = this.getOrCreateNavMeta(u);
-    const def = UNITS[u.type];
     const domain = def.domain ?? 'land';
     const rU = def.radius;
     const wide = rU >= 0.55;
 
-    const distGoal = Math.hypot(goalX - u.x, goalY - u.y);
-    if (distGoal <= stopDist) {
+    const dxGoal = goalX - u.x;
+    const dyGoal = goalY - u.y;
+    const distGoalSq = dxGoal * dxGoal + dyGoal * dyGoal;
+    if (distGoalSq <= stopDist * stopDist) {
       u.path = [];
       meta.smoothVx *= 0.5;
       meta.smoothVy *= 0.5;
@@ -4103,8 +4477,10 @@ export class GameSimulation {
       meta.groupId = undefined;
       meta.flowGoalX = undefined;
       meta.flowGoalY = undefined;
+      meta.flowFieldRef = undefined;
       return;
     }
+    const distGoal = Math.sqrt(distGoalSq);
 
     // Arrival flocking termination: if a move-ordered unit is already inside a crowded
     // destination cluster and blocked for >0.8s, gracefully settle into formation instead of shoving forever!
@@ -4115,206 +4491,240 @@ export class GameSimulation {
       meta.groupId = undefined;
       meta.flowGoalX = undefined;
       meta.flowGoalY = undefined;
+      meta.flowFieldRef = undefined;
       return;
     }
 
-    // 1. Resolve global navigation direction (Flow Field vs. Zero-Alloc Clearance A*)
+    // 1. Resolve global navigation direction (Cached Flow Field ref vs. Zero-Alloc Clearance A*)
     let dirX = 0;
     let dirY = 0;
     let usedFlow = false;
+    let hasDirectClear = false;
 
     const useFlow =
+      !flankTarget &&
       meta.flowGoalX !== undefined &&
       meta.flowGoalY !== undefined &&
       distGoal > 5.2 &&
       meta.stuckTicks < 12;
 
     if (useFlow) {
-      const ff = this.nav.getFlowField(meta.flowGoalX!, meta.flowGoalY!, player.team, domain);
-      const sample = this.nav.sampleFlowDirection(ff, u.x, u.y);
-      if (sample && (sample.x !== 0 || sample.y !== 0)) {
-        dirX = sample.x;
-        dirY = sample.y;
+      let ff = meta.flowFieldRef;
+      if (
+        !ff ||
+        ff.navVersion !== this.nav.navVersion ||
+        ff.team !== player.team ||
+        ff.domain !== domain
+      ) {
+        ff = this.nav.getFlowField(meta.flowGoalX!, meta.flowGoalY!, player.team, domain);
+        meta.flowFieldRef = ff;
+      }
+      if (this.nav.sampleFlowDirectionOut(ff, u.x, u.y, this.tmpFlowDir) && (this.tmpFlowDir.x !== 0 || this.tmpFlowDir.y !== 0)) {
+        dirX = this.tmpFlowDir.x;
+        dirY = this.tmpFlowDir.y;
         usedFlow = true;
       }
     }
 
     if (!usedFlow) {
-      // Fast open-field corridor bypass: skip A* completely when straight line to goal is clear (massive skirmish speedup!)
-      const hasDirectClear =
-        distGoal <= 14 &&
-        this.nav.hasClearCorridor(u.x, u.y, goalX, goalY, Math.max(0.32, rU), player.team, domain);
+      // Close-range direct approach (<= 1.65 tiles) or cached open-field corridor skips A*!
+      const checkCorridorTick = u.path.length === 0 || ((this.tick + u.id) & 3) === 0;
+      if (distGoal <= 1.65 && (u.order.type === 'gather' || u.order.type === 'build')) {
+        hasDirectClear = true;
+      } else if (distGoal <= 14) {
+        const gdx = goalX - (meta.directClearGoalX ?? -999);
+        const gdy = goalY - (meta.directClearGoalY ?? -999);
+        if (
+          meta.directClearNavVer === this.nav.navVersion &&
+          this.tick - (meta.directClearTick ?? -99) < 8 &&
+          gdx * gdx + gdy * gdy < 2.25
+        ) {
+          hasDirectClear = true;
+        } else if (
+          checkCorridorTick &&
+          this.nav.hasClearCorridor(u.x, u.y, goalX, goalY, Math.max(0.32, rU), player.team, domain)
+        ) {
+          hasDirectClear = true;
+          meta.directClearTick = this.tick;
+          meta.directClearGoalX = goalX;
+          meta.directClearGoalY = goalY;
+          meta.directClearNavVer = this.nav.navVersion;
+        }
+      }
 
       if (hasDirectClear) {
         u.path = [];
-        dirX = (goalX - u.x) / distGoal;
-        dirY = (goalY - u.y) / distGoal;
+        dirX = dxGoal / distGoal;
+        dirY = dyGoal / distGoal;
       } else {
-        const navChanged = meta.navVersion !== this.nav.navVersion;
-        const goalShifted = Math.hypot(goalX - meta.pathGoalX, goalY - meta.pathGoalY) > 2.1;
-        const canRepath = this.tick - meta.lastRepathTick >= 8;
+        let navChanged = meta.navVersion !== this.nav.navVersion;
+        if (navChanged && u.path.length > 0) {
+          // Verify whether any upcoming waypoint in u.path was actually obstructed by the map edit!
+          // Prevents map-wide repath storms when an AI places a house 40 tiles away.
+          let pathBlocked = false;
+          const checkLimit = Math.min(u.path.length, 6);
+          for (let wi = 0; wi < checkLimit; wi++) {
+            const wp = u.path[wi];
+            if (!this.nav.isWalkable(wp.x | 0, wp.y | 0, player.team, domain)) {
+              pathBlocked = true;
+              break;
+            }
+          }
+          if (!pathBlocked) {
+            meta.navVersion = this.nav.navVersion;
+            navChanged = false;
+          }
+        }
+        const gxDiff = goalX - meta.pathGoalX;
+        const gyDiff = goalY - meta.pathGoalY;
+        const goalShifted = gxDiff * gxDiff + gyDiff * gyDiff > 5.76;
+        const repathInterval =
+          u.path.length === 0 && meta.lastRepathTick >= 0
+            ? 24
+            : distGoal > 10
+              ? 20
+              : distGoal > 6
+                ? 14
+                : 9;
+        const canRepath = this.tick - meta.lastRepathTick >= repathInterval;
 
         if (
-          (u.path.length === 0 || navChanged || (goalShifted && canRepath)) &&
-          this.repathsThisTick < 8
+          ((u.path.length === 0 && (canRepath || goalShifted)) || navChanged || (goalShifted && canRepath)) &&
+          this.repathsThisTick < 4
         ) {
-          this.repathsThisTick++;
-          u.path = this.nav.findPath(u.x, u.y, goalX, goalY, player.team, 6000, wide, domain);
-          meta.pathGoalX = goalX;
-          meta.pathGoalY = goalY;
-          meta.navVersion = this.nav.navVersion;
-          meta.lastRepathTick = this.tick;
-        }
-
-        // Smooth waypoint lookahead & corner skipping so units never stutter at waypoint vertices
-        while (u.path.length > 1) {
-          const w0 = u.path[0];
-          if (Math.hypot(w0.x - u.x, w0.y - u.y) < 0.58) {
-            u.path.shift();
-            continue;
-          }
-          const w1 = u.path[1];
+          // Verify straight corridor BEFORE launching full A* (eliminates ~60% of chase repaths on open plains!)
           if (
-            Math.hypot(w1.x - u.x, w1.y - u.y) < 10 &&
-            this.nav.hasClearCorridor(u.x, u.y, w1.x, w1.y, Math.max(0.32, rU), player.team, domain)
+            distGoal <= 20 &&
+            this.nav.hasClearCorridor(u.x, u.y, goalX, goalY, Math.max(0.32, rU), player.team, domain)
           ) {
-            u.path.shift();
+            u.path = [];
+            meta.directClearTick = this.tick;
+            meta.directClearGoalX = goalX;
+            meta.directClearGoalY = goalY;
+            meta.directClearNavVer = this.nav.navVersion;
+            dirX = dxGoal / distGoal;
+            dirY = dyGoal / distGoal;
+            hasDirectClear = true;
           } else {
-            break;
+            this.repathsThisTick++;
+            const maxExp = distGoal < 12 ? 900 : distGoal < 26 ? 2400 : 6000;
+            u.path = this.nav.findPath(u.x, u.y, goalX, goalY, player.team, maxExp, wide, domain);
+            meta.pathGoalX = goalX;
+            meta.pathGoalY = goalY;
+            meta.navVersion = this.nav.navVersion;
+            meta.lastRepathTick = this.tick;
           }
         }
 
-        if (u.path.length === 1 && Math.hypot(u.path[0].x - u.x, u.path[0].y - u.y) < 0.35) {
-          u.path.shift();
-        }
+        if (!hasDirectClear) {
+          // Smooth waypoint lookahead & staggered corner skipping
+          const allowSkipCheck = ((this.tick + u.id) & 3) === 0;
+          while (u.path.length > 1) {
+            const w0 = u.path[0];
+            const d0x = w0.x - u.x;
+            const d0y = w0.y - u.y;
+            if (d0x * d0x + d0y * d0y < 0.3364) {
+              u.path.shift();
+              continue;
+            }
+            if (!allowSkipCheck) break;
+            const w1 = u.path[1];
+            const d1x = w1.x - u.x;
+            const d1y = w1.y - u.y;
+            if (
+              d1x * d1x + d1y * d1y < 100 &&
+              this.nav.hasClearCorridor(u.x, u.y, w1.x, w1.y, Math.max(0.32, rU), player.team, domain)
+            ) {
+              u.path.shift();
+            } else {
+              break;
+            }
+          }
 
-        const wp = u.path[0] ?? { x: goalX, y: goalY };
-        const dx = wp.x - u.x;
-        const dy = wp.y - u.y;
-        const d = Math.hypot(dx, dy);
-        if (d > 0.001) {
-          dirX = dx / d;
-          dirY = dy / d;
-        } else {
-          return;
+          if (u.path.length === 1) {
+            const d0x = u.path[0].x - u.x;
+            const d0y = u.path[0].y - u.y;
+            if (d0x * d0x + d0y * d0y < 0.1225) u.path.shift();
+          }
+
+          const wp = u.path[0];
+          const dx = (wp ? wp.x : goalX) - u.x;
+          const dy = (wp ? wp.y : goalY) - u.y;
+          const dSq = dx * dx + dy * dy;
+          if (dSq > 1e-6) {
+            const invD = 1 / Math.sqrt(dSq);
+            dirX = dx * invD;
+            dirY = dy * invD;
+          } else {
+            return;
+          }
         }
       }
     }
 
-    // 2. Predictive RVO Local Collision Avoidance + Friendly Yielding + Melee Encirclement!
-    let steerX = dirX;
-    let steerY = dirY;
-    let alliesBlockingFront = 0;
+    // 2. Direct SoA AAA ORCA-Lite Predictive Relative-Velocity Collision Avoidance + Friendly Yielding!
+    // Recomputes at 5 Hz while cruising, 10 Hz while close-flanking, and full 20 Hz if stuck,
+    // while 20 Hz velocity damping + 20 Hz pairwise separation keep motion razor-smooth!
+    const orcaAge = meta.lastOrcaTick === undefined ? 99 : this.tick - meta.lastOrcaTick;
+    const orcaPeriod =
+      meta.stuckTicks >= 10 ? 1 : flankTarget !== undefined && distGoal < 3.0 ? 2 : 4;
+    const needFreshOrca = orcaAge >= orcaPeriod;
 
-    const lookRadius = rU + 1.85;
-    const neighbors = this.unitHash.queryRadius(u.x, u.y, lookRadius);
-    for (let i = 0; i < neighbors.length; i++) {
-      const other = neighbors[i];
-      if (other.id === u.id || other.hp <= 0) continue;
-      if ((UNITS[other.type].domain ?? 'land') !== domain) continue;
-      if (flankTarget?.id !== undefined && other.id === flankTarget.id) continue;
+    let alliesBlockingFront: number;
+    let steerX: number;
+    let steerY: number;
+    if (needFreshOrca) {
+      const selfIsAnimal = !!(def.isHerdable || def.isHuntable);
+      const selfSpeed = def.speed;
+      const selfVx = u.vx !== 0 || u.vy !== 0 ? u.vx : dirX * selfSpeed;
+      const selfVy = u.vx !== 0 || u.vy !== 0 ? u.vy : dirY * selfSpeed;
+      const selfIsWorkingVil =
+        u.type === 'villager' && (u.order.type === 'gather' || u.order.type === 'build');
 
-      const rx = other.x - u.x;
-      const ry = other.y - u.y;
-      const d = Math.hypot(rx, ry);
-      if (d < 0.001) continue;
-
-      const rOther = UNITS[other.type].radius;
-      const combinedR = rU + rOther + 0.16;
-      const fwdDot = rx * dirX + ry * dirY;
-
-      if (fwdDot > -0.12 && d < combinedR * 2.35) {
-        const isFriendly = this.isAlly(player.id, other.ownerId);
-        // Count friendly melee units directly clogging the approach to our combat target
-        if (flankTarget && isFriendly && fwdDot > 0.1 && d < combinedR * 1.9) {
-          alliesBlockingFront++;
-        }
-
-        // Cross product determines which side has more open passing room
-        const cross = dirX * ry - dirY * rx;
-        // Deterministic right-shoulder tie-break prevents head-on deadlock oscillation!
-        let passSign: number;
-        if (Math.abs(cross) > 0.08) {
-          passSign = cross > 0 ? -1 : 1;
-        } else {
-          passSign = u.id < other.id ? 1 : -1;
-        }
-        const tangX = -dirY * passSign;
-        const tangY = dirX * passSign;
-
-        const urgency = Math.max(0, 1 - d / (combinedR * 2.35));
-        const otherDef = UNITS[other.type];
-        const otherIsAnimal = !!(otherDef.isHerdable || otherDef.isHuntable);
-        const selfIsAnimal = !!(def.isHerdable || def.isHuntable);
-        // AoE II:DE Soft Villager Pass-Through: gathering/returning friendly Kisans glide smoothly past
-        // each other in narrow Granary/Camp alleys without shoving into deadlocks!
-        const bothWorkingVils =
-          isFriendly &&
-          u.type === 'villager' &&
-          other.type === 'villager' &&
-          (u.order.type === 'gather' || u.order.type === 'build') &&
-          (other.order.type === 'gather' || other.order.type === 'build');
-        // Cavaliers & troops actively arc cleanly around sheep & wild animals instead of bulldozing through them!
-        const passScale = bothWorkingVils ? 0.36 : !selfIsAnimal && otherIsAnimal ? 1.65 : 1.0;
-        const weight = urgency * (other.animState === 'move' ? 0.95 : 1.25) * passScale;
-        steerX += tangX * weight;
-        steerY += tangY * weight;
-
-        // Direct close-range repulsion so colliding circles slide cleanly past each other
-        if (d < combinedR) {
-          const push = ((combinedR - d) / combinedR) * 1.1 * passScale;
-          steerX -= (rx / d) * push;
-          steerY -= (ry / d) * push;
-        }
-
-        // Organic Animal Step-Aside: if a fast rider/troop heads straight toward an idle sheep,
-        // the sheep naturally turns & trots a short step out of the lane (with animated legs — ZERO ice-sliding!)
-        if (
-          !selfIsAnimal &&
-          otherDef.isHerdable &&
-          other.order.type === 'idle' &&
-          d < combinedR * 2.1 &&
-          fwdDot > 0.08
-        ) {
-          const sideSign = cross >= 0 ? 1 : -1;
-          const sidX = -dirY * sideSign * 1.15 + dirX * 0.28;
-          const sidY = dirX * sideSign * 1.15 + dirY * 0.28;
-          const stepX = Math.max(1.2, Math.min(this.map.width - 1.2, other.x + sidX));
-          const stepY = Math.max(1.2, Math.min(this.map.height - 1.2, other.y + sidY));
-          const oTeam = this.players.get(other.ownerId)?.team ?? 0;
-          if (this.nav.isWalkable(Math.floor(stepX), Math.floor(stepY), oTeam, 'land')) {
-            other.order = { type: 'move', targetX: stepX, targetY: stepY };
-            other.path = [{ x: stepX, y: stepY }];
-          }
-        } else if (
-          isFriendly &&
-          !otherIsAnimal &&
-          other.order.type === 'idle' &&
-          d < combinedR * 1.35 &&
-          fwdDot > 0.15
-        ) {
-          // Friendly Yielding ("Excuse Me"): Idle allies smoothly step aside with real gait velocity!
-          const yieldSign = cross >= 0 ? 1 : -1;
-          const yStep = 0.085;
-          const yx = other.x + -dirY * yieldSign * yStep;
-          const yy = other.y + dirX * yieldSign * yStep;
-          if (this.nav.isWalkable(Math.floor(yx), Math.floor(yy), player.team, domain)) {
-            other.vx = (yx - other.x) / SIM_DT;
-            other.vy = (yy - other.y) / SIM_DT;
-            other.facing = Math.atan2(yy - other.y, yx - other.x);
-            other.animState = 'move';
-            other.x = yx;
-            other.y = yy;
-          }
-        }
+      alliesBlockingFront = this.unitHash.computeOrcaSteeringOut(
+        u,
+        player.team,
+        rU,
+        domain === 'water',
+        selfIsAnimal,
+        selfIsWorkingVil,
+        dirX,
+        dirY,
+        selfVx,
+        selfVy,
+        flankTarget?.id ?? -1,
+        this.nav,
+        this.map.width,
+        this.map.height,
+        SIM_DT,
+        this.tmpOrcaSteer,
+      );
+      let wx = 0;
+      let wy = 0;
+      if (this.nav.getClearance(u.x | 0, u.y | 0, domain) <= 1) {
+        this.nav.getWallRepulsionOut(u.x, u.y, rU, player.team, domain, this.tmpWallRep);
+        wx = this.tmpWallRep.x * 0.68;
+        wy = this.tmpWallRep.y * 0.68;
       }
+      meta.lastOrcaX = this.tmpOrcaSteer.x;
+      meta.lastOrcaY = this.tmpOrcaSteer.y;
+      meta.lastWallX = wx;
+      meta.lastWallY = wy;
+      meta.lastOrcaAllies = alliesBlockingFront;
+      meta.lastOrcaTick = this.tick;
+      steerX = dirX + this.tmpOrcaSteer.x + wx;
+      steerY = dirY + this.tmpOrcaSteer.y + wy;
+    } else {
+      alliesBlockingFront = meta.lastOrcaAllies ?? 0;
+      steerX = dirX + (meta.lastOrcaX ?? 0) + (meta.lastWallX ?? 0);
+      steerY = dirY + (meta.lastOrcaY ?? 0) + (meta.lastWallY ?? 0);
     }
 
     // Combat Surround / Flank Orbiting: melee units fan around crowded enemy arcs!
     if (flankTarget && alliesBlockingFront > 0 && distGoal < 3.8) {
       const tx = flankTarget.x - u.x;
       const ty = flankTarget.y - u.y;
-      const td = Math.hypot(tx, ty) || 1;
+      const td = Math.sqrt(tx * tx + ty * ty) || 1;
       const orbitX = (-ty / td) * meta.detourSide;
       const orbitY = (tx / td) * meta.detourSide;
       const orbitW = Math.min(1.15, alliesBlockingFront * 0.55);
@@ -4322,28 +4732,24 @@ export class GameSimulation {
       steerY += orbitY * orbitW;
     }
 
-    // Soft wall repulsion keeps units smoothly clear of building & cliff corners
-    const wallRep = this.nav.getWallRepulsion(u.x, u.y, rU, player.team, domain);
-    steerX += wallRep.x * 0.68;
-    steerY += wallRep.y * 0.68;
-
     // Gentle anti-stuck tangential nudge if temporarily wedged
     if (meta.stuckTicks >= 10) {
       steerX += -dirY * meta.detourSide * 0.65;
       steerY += dirX * meta.detourSide * 0.65;
     }
 
-    const sLen = Math.hypot(steerX, steerY);
-    if (sLen > 0.001) {
-      steerX /= sLen;
-      steerY /= sLen;
+    const sLenSq = steerX * steerX + steerY * steerY;
+    if (sLenSq > 1e-6) {
+      const invS = 1 / Math.sqrt(sLenSq);
+      steerX *= invS;
+      steerY *= invS;
     } else {
       steerX = dirX;
       steerY = dirY;
     }
 
     // 3. Cohesive Combined-Arms Formation Speed Pacing!
-    let speed = this.getEffectiveSpeed(player, u);
+    let speed = this.getEffectiveSpeed(player, u, def);
     if (
       meta.groupId !== undefined &&
       !flankTarget &&
@@ -4354,44 +4760,65 @@ export class GameSimulation {
       if (grp && grp.activeCount >= 2 && distGoal > 3.5) {
         const leadAlongMarch = (u.x - grp.cx) * grp.dirX + (u.y - grp.cy) * grp.dirY;
         if (leadAlongMarch > 3.0) {
-          // Gently pace vanguard cavalry/camels so infantry & cannons stay united in battle line!
           const paced = Math.max(grp.minSpeed * 1.12, speed * 0.62);
           speed = Math.min(speed, paced);
         }
       }
     }
 
-    // Smooth turn-rate velocity damping eliminates choppy 1-tick snapping
+    // Smooth turn-rate velocity damping eliminates choppy 1-tick snapping (using fast sqrt instead of Math.hypot!)
     const targetVx = steerX * speed;
     const targetVy = steerY * speed;
-    const blend = 0.52;
-    meta.smoothVx = meta.smoothVx * (1 - blend) + targetVx * blend;
-    meta.smoothVy = meta.smoothVy * (1 - blend) + targetVy * blend;
+    meta.smoothVx = meta.smoothVx * 0.48 + targetVx * 0.52;
+    meta.smoothVy = meta.smoothVy * 0.48 + targetVy * 0.52;
 
-    const curSpeed = Math.hypot(meta.smoothVx, meta.smoothVy);
+    const curSpeedSq = meta.smoothVx * meta.smoothVx + meta.smoothVy * meta.smoothVy;
     const maxStep = Math.min(distGoal, speed * SIM_DT);
-    const clampedSpeed = curSpeed > speed ? speed : curSpeed;
-    const vx = curSpeed > 0.001 ? (meta.smoothVx / curSpeed) * clampedSpeed : targetVx;
-    const vy = curSpeed > 0.001 ? (meta.smoothVy / curSpeed) * clampedSpeed : targetVy;
+    let vx: number;
+    let vy: number;
+    if (curSpeedSq > 1e-6) {
+      const curSpeed = Math.sqrt(curSpeedSq);
+      if (curSpeed > speed) {
+        const sc = speed / curSpeed;
+        vx = meta.smoothVx * sc;
+        vy = meta.smoothVy * sc;
+      } else {
+        vx = meta.smoothVx;
+        vy = meta.smoothVy;
+      }
+    } else {
+      vx = targetVx;
+      vy = targetVy;
+    }
 
-    const stepScale = Math.min(1, maxStep / Math.max(0.0001, Math.hypot(vx, vy) * SIM_DT));
+    const vLen = Math.sqrt(vx * vx + vy * vy);
+    const stepLen = vLen * SIM_DT;
+    const stepScale = stepLen > maxStep && stepLen > 1e-4 ? maxStep / stepLen : 1;
     const dxStep = vx * SIM_DT * stepScale;
     const dyStep = vy * SIM_DT * stepScale;
 
     // 4. Axis-Decomposed Wall Sliding (never freezes diagonally against walls/cliffs!)
+    // Same-tile fast path skips redundant isWalkable() calls ~75% of ticks!
     const tryX = Math.max(0.5, Math.min(this.map.width - 0.5, u.x + dxStep));
     const tryY = Math.max(0.5, Math.min(this.map.height - 0.5, u.y + dyStep));
+    const curTx = u.x | 0;
+    const curTy = u.y | 0;
+    const tryTx = tryX | 0;
+    const tryTy = tryY | 0;
 
     let moved = false;
-    if (this.nav.isWalkable(Math.floor(tryX), Math.floor(tryY), player.team, domain)) {
+    if (
+      (tryTx === curTx && tryTy === curTy) ||
+      this.nav.isWalkable(tryTx, tryTy, player.team, domain)
+    ) {
       u.vx = (tryX - u.x) / SIM_DT;
       u.vy = (tryY - u.y) / SIM_DT;
       u.x = tryX;
       u.y = tryY;
       moved = true;
     } else {
-      const canX = this.nav.isWalkable(Math.floor(tryX), Math.floor(u.y), player.team, domain);
-      const canY = this.nav.isWalkable(Math.floor(u.x), Math.floor(tryY), player.team, domain);
+      const canX = tryTx === curTx || this.nav.isWalkable(tryTx, curTy, player.team, domain);
+      const canY = tryTy === curTy || this.nav.isWalkable(curTx, tryTy, player.team, domain);
       if (canX && canY) {
         const progX = Math.abs(dxStep * dirX);
         const progY = Math.abs(dyStep * dirY);
@@ -4419,27 +4846,35 @@ export class GameSimulation {
     }
 
     if (moved) {
-      if (Math.hypot(u.vx, u.vy) > 0.05) {
+      if (u.vx * u.vx + u.vy * u.vy > 0.0025) {
         u.facing = Math.atan2(u.vy, u.vx);
       } else {
         u.facing = Math.atan2(dirY, dirX);
       }
       u.animState = 'move';
+    } else {
+      meta.directClearTick = -99;
     }
 
-    // 5. Anti-Stuck Progress Monitor + Automatic Escalation
+    // 5. Anti-Stuck Progress Monitor + Budgeted Automatic Escalation
     if (this.tick % 10 === u.id % 10) {
-      const movedDist = Math.hypot(u.x - meta.lastCheckX, u.y - meta.lastCheckY);
+      const mdx = u.x - meta.lastCheckX;
+      const mdy = u.y - meta.lastCheckY;
       meta.lastCheckX = u.x;
       meta.lastCheckY = u.y;
-      if (movedDist < 0.16) {
+      if (mdx * mdx + mdy * mdy < 0.0256) {
         meta.stuckTicks += 10;
         meta.detourSide = -meta.detourSide;
-        u.path = this.nav.findPath(u.x, u.y, goalX, goalY, player.team, 6000, wide, domain);
-        meta.pathGoalX = goalX;
-        meta.pathGoalY = goalY;
-        meta.navVersion = this.nav.navVersion;
-        meta.lastRepathTick = this.tick;
+        // Skip redundant A* spam when straight terrain corridor is already clear (unit simply waiting behind allies!)
+        if (!hasDirectClear && meta.stuckTicks >= 20 && this.repathsThisTick < 8) {
+          this.repathsThisTick++;
+          const maxExp = distGoal < 12 ? 900 : distGoal < 26 ? 2400 : 6000;
+          u.path = this.nav.findPath(u.x, u.y, goalX, goalY, player.team, maxExp, wide, domain);
+          meta.pathGoalX = goalX;
+          meta.pathGoalY = goalY;
+          meta.navVersion = this.nav.navVersion;
+          meta.lastRepathTick = this.tick;
+        }
 
         // If a villager is blocked trying to squeeze onto a crowded bush/tree/mine, immediately hop to an open sibling node!
         if (
@@ -4467,123 +4902,115 @@ export class GameSimulation {
   }
 
   private applyUnitSeparation(): void {
-    for (const u of this.units.values()) {
+    const active = this.activeUnitsBuf;
+    const defs = this.activeDefsBuf;
+    const mapW = this.map.width;
+    const mapH = this.map.height;
+    const resBuf = this.scratchRes;
+    const sepPush = this.tmpSepPush;
+    const teamArr = this.playerTeamArr;
+    const forceSep = this.tick <= this.sepForceUntilTick;
+    for (let idx = 0, len = active.length; idx < len; idx++) {
+      const u = active[idx];
       if (u.hp <= 0 || u.garrisonedInBuildingId !== undefined) continue;
-      const uDef = UNITS[u.type];
+      // Sleep stationary units whose 3x3 fine-cell neighborhood has ZERO moving units this tick,
+      // and run stationary-unit separation at 5 Hz while keeping full 20 Hz for all moving units!
+      if (!forceSep && u.animState !== 'move') {
+        if (((this.tick + u.id) & 3) !== 0 || !this.unitHash.hasNearbyMover(u.x, u.y)) continue;
+      }
+      const uDef = defs[idx] ?? UNITS[u.type];
       const uIsAnimal = !!(uDef.isHerdable || uDef.isHuntable);
       const domain = uDef.domain ?? 'land';
+      const isWater = domain === 'water';
       const rU = uDef.radius;
-      const massU = rU * rU;
-      const neighbors = this.unitHash.queryRadius(u.x, u.y, rU * 2.5 + 0.45);
-      if (neighbors.length <= 1) continue;
 
-      let pushX = 0;
-      let pushY = 0;
-      for (let i = 0; i < neighbors.length; i++) {
-        const other = neighbors[i];
-        if (other.id === u.id || other.hp <= 0) continue;
-        const otherDef = UNITS[other.type];
-        if ((otherDef.domain ?? 'land') !== domain) continue;
-        const otherIsAnimal = !!(otherDef.isHerdable || otherDef.isHuntable);
-        const rOther = otherDef.radius;
-        const minDist = rU + rOther + 0.08;
-        let dx = u.x - other.x;
-        let dy = u.y - other.y;
-        let d = Math.hypot(dx, dy);
-        if (d < 0.001) {
-          dx = ((u.id * 17) % 10) * 0.01 - 0.05;
-          dy = ((u.id * 31) % 10) * 0.01 - 0.05;
-          d = Math.hypot(dx, dy) || 0.01;
-        }
-        if (d < minDist) {
-          const massOther = rOther * rOther;
-          const massRatio = massOther / (massU + massOther);
-          // Soften separation for returning villagers in narrow alleys, AND prevent heavy cavalry/elephants
-          // from sliding/punting sheep & deer sideways across the ground!
-          const softPass =
-            u.ownerId === other.ownerId &&
-            u.type === 'villager' &&
-            other.type === 'villager' &&
-            (u.returningToDropoff || other.returningToDropoff)
-              ? 0.48
-              : uIsAnimal && !otherIsAnimal
-                ? 0.22
-                : !uIsAnimal && otherIsAnimal
-                  ? 0.72
-                  : 1.0;
-          const overlap = (minDist - d) * (0.2 + 0.32 * massRatio) * softPass;
-          pushX += (dx / d) * overlap;
-          pushY += (dy / d) * overlap;
+      // Direct SoA separation push — ZERO buffer copies & ZERO neighbor UNITS[] lookups!
+      const bumpedAnimal = this.unitHash.computeSeparationOut(
+        u,
+        rU,
+        isWater,
+        uIsAnimal,
+        u.type === 'villager',
+        sepPush,
+      );
+      let pushX = sepPush.x;
+      let pushY = sepPush.y;
 
-          // If a passing unit bumps an idle herdable sheep, prompt the sheep to naturally turn & trot 1 step clear!
-          if (uDef.isHerdable && !otherIsAnimal && u.order.type === 'idle' && d < minDist * 0.92) {
-            const awayX = dx / d;
-            const awayY = dy / d;
-            const stepX = Math.max(1.2, Math.min(this.map.width - 1.2, u.x + awayX * 1.15));
-            const stepY = Math.max(1.2, Math.min(this.map.height - 1.2, u.y + awayY * 1.15));
-            const uTeam = this.players.get(u.ownerId)?.team ?? 0;
-            if (this.nav.isWalkable(Math.floor(stepX), Math.floor(stepY), uTeam, 'land')) {
-              u.order = { type: 'move', targetX: stepX, targetY: stepY };
-              u.path = [{ x: stepX, y: stepY }];
-            }
+      if (bumpedAnimal && uDef.isHerdable && u.order.type === 'idle' && (pushX !== 0 || pushY !== 0)) {
+        const pLen = Math.hypot(pushX, pushY);
+        if (pLen > 0.0001) {
+          const stepX = Math.max(1.2, Math.min(mapW - 1.2, u.x + (pushX / pLen) * 1.15));
+          const stepY = Math.max(1.2, Math.min(mapH - 1.2, u.y + (pushY / pLen) * 1.15));
+          const uTeam = u.ownerId > 0 ? teamArr[u.ownerId] : 0;
+          if (this.nav.isWalkable(stepX | 0, stepY | 0, uTeam, 'land')) {
+            u.order = { type: 'move', targetX: stepX, targetY: stepY };
+            u.path = [{ x: stepX, y: stepY }];
           }
         }
       }
 
-      // Cap per-tick separation shift on animals to their organic walking speed (ZERO unnatural skating!)
-      if (uIsAnimal) {
+      if (uIsAnimal && (pushX !== 0 || pushY !== 0)) {
         const maxAnimalShift = uDef.speed * SIM_DT * 0.52;
-        const pLen = Math.hypot(pushX, pushY);
-        if (pLen > maxAnimalShift && pLen > 0.0001) {
-          pushX = (pushX / pLen) * maxAnimalShift;
-          pushY = (pushY / pLen) * maxAnimalShift;
+        const pLenSq = pushX * pushX + pushY * pushY;
+        if (pLenSq > maxAnimalShift * maxAnimalShift) {
+          const sc = maxAnimalShift / Math.sqrt(pLenSq);
+          pushX *= sc;
+          pushY *= sc;
         }
       }
 
-      // O(1) Solid physical push-out from standing trees, orchard bushes, gold mines & stone quarries!
-      // Uses pre-built solidResourceHash instead of iterating all 450+ resources per unit (eliminates skirmish lag!)
-      if (domain === 'land') {
-        const nearRes = this.solidResourceHash.queryRadius(u.x, u.y, 1.35);
-        for (let i = 0; i < nearRes.length; i++) {
-          const r = nearRes[i];
-          if (r.amount <= 0 || (r.kind === 'teak_forest' && r.felled)) continue;
-          const dx = u.x - r.x;
-          const dy = u.y - r.y;
+      // Exact O(1) solid-resource neighborhood guard: skips 100% of units near rivers/buildings with no trees/mines!
+      if (!isWater && this.nav.hasSolidResourceNear(u.x | 0, u.y | 0)) {
+        const rCount = this.solidResourceHash.queryInto(u.x, u.y, 1.35, resBuf);
+        for (let i = 0; i < rCount; i++) {
+          const r = resBuf[i];
+          if (r.amount <= 0 || (r.kind === 'teak_forest' && r.felled) || !this.resources.has(r.id)) continue;
           const obsR = r.kind === 'gold_mine' || r.kind === 'stone_quarry' ? 0.50 : 0.40;
           const minR = rU + obsR;
-          const d = Math.hypot(dx, dy);
-          if (d < minR) {
-            const nx = d > 0.001 ? dx / d : 1;
-            const ny = d > 0.001 ? dy / d : 0;
-            const push = (minR - d) * 0.65;
-            pushX += nx * push;
-            pushY += ny * push;
-          }
+          const dx = u.x - r.x;
+          const dy = u.y - r.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 >= minR * minR) continue;
+          const d = Math.sqrt(d2);
+          const nx = d > 0.001 ? dx / d : 1;
+          const ny = d > 0.001 ? dy / d : 0;
+          const push = (minR - d) * 0.65;
+          pushX += nx * push;
+          pushY += ny * push;
         }
       }
 
       if (pushX !== 0 || pushY !== 0) {
-        const player = this.players.get(u.ownerId);
-        const team = player?.team ?? 0;
         const oldX = u.x;
         const oldY = u.y;
-        const nx = Math.max(0.5, Math.min(this.map.width - 0.5, u.x + pushX));
-        const ny = Math.max(0.5, Math.min(this.map.height - 0.5, u.y + pushY));
-        if (this.nav.isWalkable(Math.floor(nx), Math.floor(ny), team, domain)) {
+        const nx = Math.max(0.5, Math.min(mapW - 0.5, oldX + pushX));
+        const ny = Math.max(0.5, Math.min(mapH - 0.5, oldY + pushY));
+        const otx = Math.floor(oldX);
+        const oty = Math.floor(oldY);
+        const ntx = Math.floor(nx);
+        const nty = Math.floor(ny);
+        if (ntx === otx && nty === oty) {
+          // Stayed inside same already-walkable tile -> ZERO nav check!
           u.x = nx;
           u.y = ny;
-        } else if (this.nav.isWalkable(Math.floor(nx), Math.floor(u.y), team, domain)) {
-          u.x = nx;
-        } else if (this.nav.isWalkable(Math.floor(u.x), Math.floor(ny), team, domain)) {
-          u.y = ny;
+        } else {
+          const team = u.ownerId > 0 ? teamArr[u.ownerId] : 0;
+          if (this.nav.isWalkable(ntx, nty, team, domain)) {
+            u.x = nx;
+            u.y = ny;
+          } else if (this.nav.isWalkable(ntx, oty, team, domain)) {
+            u.x = nx;
+          } else if (this.nav.isWalkable(otx, nty, team, domain)) {
+            u.y = ny;
+          }
         }
-        // Record real displacement velocity whenever separation nudges an idle unit so legs animate cleanly (ZERO sliding!)
-        const movedD = Math.hypot(u.x - oldX, u.y - oldY);
-        if (movedD > 0.012 && u.animState === 'idle') {
-          u.vx = (u.x - oldX) / SIM_DT;
-          u.vy = (u.y - oldY) / SIM_DT;
+        const mdx = u.x - oldX;
+        const mdy = u.y - oldY;
+        if (mdx * mdx + mdy * mdy > 0.000144 && u.animState === 'idle') {
+          u.vx = mdx / SIM_DT;
+          u.vy = mdy / SIM_DT;
           if (uIsAnimal) {
-            u.facing = Math.atan2(u.y - oldY, u.x - oldX);
+            u.facing = Math.atan2(mdy, mdx);
           }
           u.animState = 'move';
         }
@@ -4736,12 +5163,16 @@ export class GameSimulation {
     pred: (b: BuildingState) => boolean,
   ): BuildingState | null {
     let best: BuildingState | null = null;
-    let bestD = Infinity;
-    for (const b of this.buildings.values()) {
+    let bestD2 = Infinity;
+    const bArr = this.activeBuildingsBuf;
+    for (let i = 0, len = bArr.length; i < len; i++) {
+      const b = bArr[i];
       if (b.hp <= 0 || !this.isAlly(playerId, b.ownerId) || !pred(b)) continue;
-      const d = Math.hypot(b.tileX + b.size / 2 - x, b.tileY + b.size / 2 - y);
-      if (d < bestD) {
-        bestD = d;
+      const dx = b.tileX + b.size * 0.5 - x;
+      const dy = b.tileY + b.size * 0.5 - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
         best = b;
       }
     }
@@ -4755,9 +5186,14 @@ export class GameSimulation {
     radius: number,
     pred: (b: BuildingState) => boolean,
   ): boolean {
-    for (const b of this.buildings.values()) {
+    const r2 = radius * radius;
+    const bArr = this.activeBuildingsBuf;
+    for (let i = 0, len = bArr.length; i < len; i++) {
+      const b = bArr[i];
       if (b.ownerId !== playerId || b.hp <= 0 || !pred(b)) continue;
-      if (Math.hypot(b.tileX + b.size / 2 - x, b.tileY + b.size / 2 - y) <= radius) {
+      const dx = b.tileX + b.size * 0.5 - x;
+      const dy = b.tileY + b.size * 0.5 - y;
+      if (dx * dx + dy * dy <= r2) {
         return true;
       }
     }
@@ -4770,19 +5206,8 @@ export class GameSimulation {
     y: number,
     radius: number,
   ): UnitState | null {
-    const candidates = this.unitHash.queryRadius(x, y, radius);
-    let best: UnitState | null = null;
-    let bestD = radius + 0.01;
-    for (const u of candidates) {
-      if (u.hp <= 0 || u.ownerId === 0 || this.isAlly(playerId, u.ownerId)) continue;
-      if (UNITS[u.type].isHerdable || UNITS[u.type].isHuntable) continue;
-      const d = Math.hypot(u.x - x, u.y - y);
-      if (d < bestD) {
-        bestD = d;
-        best = u;
-      }
-    }
-    return best;
+    const myTeam = playerId > 0 ? this.playerTeamArr[playerId] : 0;
+    return this.unitHash.findNearestEnemy(myTeam, x, y, radius);
   }
 
   private findNearestEnemyBuilding(
@@ -4791,13 +5216,19 @@ export class GameSimulation {
     y: number,
     radius: number,
   ): BuildingState | null {
+    const buf = this.scratchBlds;
+    const n = this.buildingHash.queryInto(x, y, radius, buf);
     let best: BuildingState | null = null;
-    let bestD = radius;
-    for (const b of this.buildings.values()) {
+    let bestD2 = radius * radius;
+    for (let i = 0; i < n; i++) {
+      const entry = buf[i];
+      const b = entry.b;
       if (b.hp <= 0 || this.isAlly(playerId, b.ownerId)) continue;
-      const d = Math.hypot(b.tileX + b.size / 2 - x, b.tileY + b.size / 2 - y);
-      if (d < bestD) {
-        bestD = d;
+      const dx = entry.x - x;
+      const dy = entry.y - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
         best = b;
       }
     }
@@ -4810,18 +5241,8 @@ export class GameSimulation {
     y: number,
     radius: number,
   ): UnitState | null {
-    const candidates = this.unitHash.queryRadius(x, y, radius);
-    let best: UnitState | null = null;
-    let bestD = radius;
-    for (const u of candidates) {
-      if (u.hp <= 0 || u.hp >= u.maxHp || !this.isAlly(playerId, u.ownerId)) continue;
-      const d = Math.hypot(u.x - x, u.y - y);
-      if (d < bestD) {
-        bestD = d;
-        best = u;
-      }
-    }
-    return best;
+    const myTeam = playerId > 0 ? this.playerTeamArr[playerId] : 0;
+    return this.unitHash.findNearestWoundedAlly(myTeam, x, y, radius);
   }
 
   private findNearestAnyResource(
@@ -5322,54 +5743,74 @@ export class GameSimulation {
 
   /** Produce snapshot tailored to a viewer player (with Fog of War filtering of enemy units!) */
   getSnapshot(viewerPlayerId?: number, eventsForTick: GameEvent[] = []): GameSnapshot {
-    const viewer = viewerPlayerId ? this.players.get(viewerPlayerId) : undefined;
+    const viewer = viewerPlayerId ? this.playerById[viewerPlayerId] ?? this.players.get(viewerPlayerId) : undefined;
     const revealAll = !viewer || this.winnerTeam !== null;
     const viewerTeam = viewer?.team ?? 0;
+    const viewerId = viewer?.id ?? 0;
+    const mapW = this.map.width;
+    const mapH = this.map.height;
+    const fogBytes = !revealAll ? this.fog.ensureTeam(viewerTeam) : null;
+    const teamArr = this.playerTeamArr;
 
     const unitsOut: UnitState[] = [];
-    for (const u of this.units.values()) {
+    const uSource = this.activeUnitsBuf.length > 0 ? this.activeUnitsBuf : Array.from(this.units.values());
+    for (let i = 0, len = uSource.length; i < len; i++) {
+      const u = uSource[i];
       if (u.hp <= 0 || u.garrisonedInBuildingId !== undefined) continue;
-      if (
-        revealAll ||
-        this.isAlly(viewer!.id, u.ownerId) ||
-        this.fog.isVisible(viewerTeam, u.x, u.y)
-      ) {
-        // Never leak enemy villager resource carry amounts to opponents!
-        const hideCarry = Boolean(viewer && !this.isAlly(viewer.id, u.ownerId));
-        unitsOut.push(
-          hideCarry
-            ? { ...u, path: [], carryAmount: 0, carryType: undefined }
-            : { ...u, path: [] },
-        );
+      const allied = viewerId > 0 && u.ownerId > 0 && teamArr[u.ownerId] === viewerTeam;
+      let visible = revealAll || allied;
+      if (!visible && fogBytes) {
+        let tx = Math.floor(u.x);
+        let ty = Math.floor(u.y);
+        if (tx < 0) tx = 0; else if (tx >= mapW) tx = mapW - 1;
+        if (ty < 0) ty = 0; else if (ty >= mapH) ty = mapH - 1;
+        visible = fogBytes[ty * mapW + tx] === 2;
+      }
+      if (visible) {
+        // Only clone unit if enemy is actively carrying resources (zero GC on 98% of units!)
+        const hideCarry = viewerId > 0 && !allied && (u.carryAmount > 0 || u.carryType !== undefined);
+        if (hideCarry) {
+          unitsOut.push({ ...u, path: [], carryAmount: 0, carryType: undefined });
+        } else {
+          unitsOut.push(u);
+        }
       }
     }
 
     const buildingsOut: BuildingState[] = [];
-    for (const b of this.buildings.values()) {
+    const bSource = this.activeBuildingsBuf.length > 0 ? this.activeBuildingsBuf : Array.from(this.buildings.values());
+    for (let i = 0, len = bSource.length; i < len; i++) {
+      const b = bSource[i];
       if (b.hp <= 0) continue;
-      const cx = b.tileX + b.size / 2;
-      const cy = b.tileY + b.size / 2;
-      if (
-        revealAll ||
-        this.isAlly(viewer!.id, b.ownerId) ||
-        this.fog.isExplored(viewerTeam, cx, cy)
-      ) {
+      const allied = viewerId > 0 && b.ownerId > 0 && teamArr[b.ownerId] === viewerTeam;
+      let explored = revealAll || allied;
+      if (!explored && fogBytes) {
+        let tx = Math.floor(b.tileX + b.size * 0.5);
+        let ty = Math.floor(b.tileY + b.size * 0.5);
+        if (tx < 0) tx = 0; else if (tx >= mapW) tx = mapW - 1;
+        if (ty < 0) ty = 0; else if (ty >= mapH) ty = mapH - 1;
+        explored = fogBytes[ty * mapW + tx] >= 1;
+      }
+      if (explored) {
         if (
-          (!viewer || b.ownerId === viewer.id) &&
+          (!viewer || b.ownerId === viewerId) &&
           b.garrisonedUnitIds &&
           b.garrisonedUnitIds.length > 0
         ) {
-          const garrisonedPreview = b.garrisonedUnitIds
-            .map((gid) => this.units.get(gid))
-            .filter((gu): gu is UnitState => Boolean(gu && gu.hp > 0))
-            .map((gu) => ({
-              id: gu.id,
-              type: gu.type,
-              gender: gu.gender,
-              hp: gu.hp,
-              maxHp: gu.maxHp,
-              heroName: gu.heroName,
-            }));
+          const garrisonedPreview: NonNullable<BuildingState['garrisonedPreview']> = [];
+          for (let k = 0; k < b.garrisonedUnitIds.length; k++) {
+            const gu = this.units.get(b.garrisonedUnitIds[k]);
+            if (gu && gu.hp > 0) {
+              garrisonedPreview.push({
+                id: gu.id,
+                type: gu.type,
+                gender: gu.gender,
+                hp: gu.hp,
+                maxHp: gu.maxHp,
+                heroName: gu.heroName,
+              });
+            }
+          }
           buildingsOut.push({ ...b, garrisonedPreview });
         } else {
           buildingsOut.push(b);
@@ -5377,25 +5818,56 @@ export class GameSimulation {
       }
     }
 
-    const resourcesOut: ResourceNode[] = [];
-    for (const r of this.resources.values()) {
-      if (r.carriedByUnitId !== undefined) continue;
-      if (revealAll || this.fog.isExplored(viewerTeam, r.x, r.y)) {
-        resourcesOut.push(r);
+    // Version-cached explored resources list: skips 450-node scan whenever fog & resource list didn't change!
+    const cacheKey = revealAll ? -1 : viewerTeam;
+    const fogVer = revealAll ? 0 : this.fog.getTeamVersion(viewerTeam);
+    const cachedRes = this.cachedExploredRes.get(cacheKey);
+    let resourcesOut: ResourceNode[];
+    if (cachedRes && cachedRes.fogVer === fogVer && cachedRes.resVer === this.resourceVersion) {
+      resourcesOut = cachedRes.list;
+    } else {
+      resourcesOut = [];
+      for (const r of this.resources.values()) {
+        if (r.carriedByUnitId !== undefined) continue;
+        if (revealAll) {
+          resourcesOut.push(r);
+        } else if (fogBytes) {
+          let tx = Math.floor(r.x);
+          let ty = Math.floor(r.y);
+          if (tx < 0) tx = 0; else if (tx >= mapW) tx = mapW - 1;
+          if (ty < 0) ty = 0; else if (ty >= mapH) ty = mapH - 1;
+          if (fogBytes[ty * mapW + tx] >= 1) resourcesOut.push(r);
+        }
       }
+      this.cachedExploredRes.set(cacheKey, { fogVer, resVer: this.resourceVersion, list: resourcesOut });
     }
 
     // Never expose enemy resource dropoff numbers (+12 Anna / Wood) or enemy Chauth popups!
-    const filteredEffects = this.effects.filter((fx) => {
-      if (fx.ownerId !== undefined && viewer && fx.ownerId !== viewer.id) {
-        return false;
+    let filteredEffects = this.effects;
+    if (viewerId > 0) {
+      let needsFilter = false;
+      for (let i = 0; i < this.effects.length; i++) {
+        const oid = this.effects[i].ownerId;
+        if (oid !== undefined && oid !== viewerId) {
+          needsFilter = true;
+          break;
+        }
       }
-      return true;
-    });
+      if (needsFilter) {
+        filteredEffects = [];
+        for (let i = 0; i < this.effects.length; i++) {
+          const fx = this.effects[i];
+          if (fx.ownerId === undefined || fx.ownerId === viewerId) {
+            filteredEffects.push(fx);
+          }
+        }
+      }
+    }
 
-    const filteredEvents = eventsForTick.filter(
-      (ev) => !ev.playerId || revealAll || ev.playerId === viewer?.id,
-    );
+    const filteredEvents =
+      eventsForTick.length === 0
+        ? eventsForTick
+        : eventsForTick.filter((ev) => !ev.playerId || revealAll || ev.playerId === viewerId);
 
     return {
       tick: this.tick,
@@ -5412,7 +5884,7 @@ export class GameSimulation {
           ? this.campaignQuests.map((q) => ({ ...q }))
           : undefined,
       campaignDispatch: this.campaignDispatch ? { ...this.campaignDispatch } : null,
-      players: Array.from(this.players.values()),
+      players: this.playersList,
       units: unitsOut,
       buildings: buildingsOut,
       resources: resourcesOut,

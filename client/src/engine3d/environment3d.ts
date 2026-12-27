@@ -10,13 +10,14 @@ import * as THREE from 'three';
 export class Environment3D {
   readonly sunLight: THREE.DirectionalLight;
   readonly hemiLight: THREE.HemisphereLight;
-  readonly rimLight: THREE.DirectionalLight;
   readonly envRT: THREE.WebGLRenderTarget;
 
   // Sun shines from WNW afternoon angle (casts rich SE shadows matching AoE IV hero lighting!)
   readonly sunDir = new THREE.Vector3(-0.62, 0.72, -0.32).normalize();
-  private readonly shadowSpan = 40;
-  private readonly shadowMapSize = 2048;
+  private readonly shadowSpan = 28;
+  private readonly shadowMapSize = 1024;
+  private lastShadowX = Number.NaN;
+  private lastShadowZ = Number.NaN;
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene) {
     // 1. Procedural Golden-Afternoon Indian Sky PMREM Environment Map (Real IBL Reflections!)
@@ -25,14 +26,14 @@ export class Environment3D {
     const skyTex = this.createProceduralSkyTexture(512, 256);
     this.envRT = pmrem.fromEquirectangular(skyTex);
     scene.environment = this.envRT.texture;
-    scene.environmentIntensity = 0.78;
+    scene.environmentIntensity = 0.92;
     scene.background = new THREE.Color('#0c0a07');
     scene.fog = new THREE.FogExp2('#1c2226', 0.0034);
     skyTex.dispose();
     pmrem.dispose();
 
     // 2. Primary Warm Golden Afternoon Sun with Crisp Soft Shadows!
-    this.sunLight = new THREE.DirectionalLight('#fff0d2', 2.95);
+    this.sunLight = new THREE.DirectionalLight('#fff0d2', 3.05);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(this.shadowMapSize, this.shadowMapSize);
     this.sunLight.shadow.camera.near = 4;
@@ -43,25 +44,23 @@ export class Environment3D {
     this.sunLight.shadow.camera.bottom = -this.shadowSpan;
     this.sunLight.shadow.bias = -0.00045;
     this.sunLight.shadow.normalBias = 0.032;
-    this.sunLight.shadow.radius = 2.2;
+    this.sunLight.shadow.radius = 2.0;
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
 
-    // 3. Cool Azure Sky + Warm Earth Bounce Hemisphere Ambient Light
-    this.hemiLight = new THREE.HemisphereLight('#9ecff7', '#614f38', 0.92);
+    // 3. Cool Azure Sky + Warm Earth Bounce Hemisphere Ambient Light (replaces 2nd DirectionalLight PBR cost!)
+    this.hemiLight = new THREE.HemisphereLight('#a8d6fa', '#765e40', 1.12);
     scene.add(this.hemiLight);
-
-    // 4. Subtle Warm Rim Backlight separating armored troops & temple spires cleanly from shadows
-    this.rimLight = new THREE.DirectionalLight('#ffd594', 0.48);
-    this.rimLight.position.set(28, 18, 34);
-    scene.add(this.rimLight);
   }
 
-  /** Keep shadow camera tightly focused on visible area & texel-snapped to eliminate shadow crawl! */
-  updateShadowFocus(targetX: number, targetY: number, targetZ: number): void {
+  /** Keep shadow camera tightly focused on visible area & texel-snapped to eliminate shadow crawl! Returns true if shadow focus moved. */
+  updateShadowFocus(targetX: number, targetY: number, targetZ: number): boolean {
     const texelWorld = (this.shadowSpan * 2) / this.shadowMapSize;
     const sx = Math.round(targetX / texelWorld) * texelWorld;
     const sz = Math.round(targetZ / texelWorld) * texelWorld;
+    const moved = Math.abs(sx - this.lastShadowX) > 0.08 || Math.abs(sz - this.lastShadowZ) > 0.08 || Number.isNaN(this.lastShadowX);
+    this.lastShadowX = sx;
+    this.lastShadowZ = sz;
     this.sunLight.target.position.set(sx, targetY, sz);
     this.sunLight.position.set(
       sx + this.sunDir.x * 58,
@@ -69,6 +68,7 @@ export class Environment3D {
       sz + this.sunDir.z * 58,
     );
     this.sunLight.target.updateMatrixWorld();
+    return moved;
   }
 
   private createProceduralSkyTexture(w: number, h: number): THREE.CanvasTexture {

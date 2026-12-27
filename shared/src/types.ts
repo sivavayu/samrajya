@@ -555,8 +555,10 @@ export interface MatchConfig {
 export interface FogSnapshot {
   width: number;
   height: number;
+  /** Monotonic fog revision so renderers skip redundant GPU texture rebuilds */
+  version?: number;
   // 0 = unexplored, 1 = explored, 2 = visible
-  cells: number[];
+  cells: Uint8Array | number[];
 }
 
 export interface WonderCountdownInfo {
