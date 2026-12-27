@@ -676,4 +676,67 @@ describe('Economy, Baoli/Eri Aura, Auto-Reseed & Civilization Mechanics', () => 
     expect(sim.victoryReason).toContain('Wonder Victory');
     expect(sim.victoryReason).toContain('Ramappa');
   });
+
+  it('spawns both Male & Female Kisans, drops off resources cleanly on dropoff command, hides enemy gather numbers, and ungarrisons individual units', () => {
+    const sim = makeSim('kakatiya', 'chola');
+    const p1 = sim.players.get(1)!;
+    const tc = Array.from(sim.buildings.values()).find((b) => b.ownerId === 1 && b.type === 'rajadhani')!;
+
+    // 1. Balanced mix of Male & Female Kisans
+    const vils = Array.from(sim.units.values()).filter((u) => u.ownerId === 1 && u.type === 'villager');
+    expect(vils.some((v) => v.gender === 'female')).toBe(true);
+    expect(vils.some((v) => v.gender === 'male')).toBe(true);
+
+    // 2. Dropoff command deposits carried resources at Rajadhani WITHOUT garrisoning!
+    const k = sim.createUnit(1, 'villager', tc.tileX + 3.6, tc.tileY + 1.5);
+    k.carryType = 'wood';
+    k.carryAmount = 10;
+    const startWood = p1.resources.wood;
+    sim.applyCommand(1, { type: 'dropoff', unitIds: [k.id], buildingId: tc.id });
+    let p1SawDropoff = false;
+    let p2SawDropoff = false;
+    for (let i = 0; i < 45; i++) {
+      sim.step();
+      if (sim.getSnapshot(1).effects.some((fx) => fx.kind === 'resource_dropoff')) p1SawDropoff = true;
+      if (sim.getSnapshot(2).effects.some((fx) => fx.kind === 'resource_dropoff')) p2SawDropoff = true;
+    }
+
+    expect(p1.resources.wood).toBeGreaterThanOrEqual(startWood + 10);
+    expect(k.carryAmount).toBe(0);
+    expect(k.garrisonedInBuildingId).toBeUndefined();
+
+    // 3. Enemy snapshot MUST NOT see Player 1's resource_dropoff numbers or villager carryAmount!
+    const carrier = sim.createUnit(1, 'villager', tc.tileX + 2.5, tc.tileY + 1.5);
+    carrier.carryType = 'gold';
+    carrier.carryAmount = 9;
+    expect(p1SawDropoff).toBe(true);
+    expect(p2SawDropoff).toBe(false);
+    // Even if Player 2 has vision on carrier, carryAmount is stripped to 0!
+    const enemyScout = sim.createUnit(2, 'sawar', carrier.x + 1.5, carrier.y);
+    sim.fog.update(Array.from(sim.units.values()), Array.from(sim.buildings.values()), new Map([[1, 1], [2, 2]]));
+    const p2UnitView = sim.getSnapshot(2).units.find((u) => u.id === carrier.id);
+    expect(p2UnitView).toBeDefined();
+    expect(p2UnitView!.carryAmount).toBe(0);
+    expect(p2UnitView!.carryType).toBeUndefined();
+    sim.units.delete(enemyScout.id);
+
+    // 4. Individual ungarrison_unit ejects ONLY the clicked unit while keeping others garrisoned!
+    const u1 = sim.createUnit(1, 'paik', tc.tileX + 3.4, tc.tileY + 1);
+    const u2 = sim.createUnit(1, 'bhala', tc.tileX + 3.4, tc.tileY + 2);
+    const u3 = sim.createUnit(1, 'longbowman', tc.tileX + 3.4, tc.tileY + 2.5);
+    sim.applyCommand(1, { type: 'garrison', unitIds: [u1.id, u2.id, u3.id], buildingId: tc.id });
+    for (let i = 0; i < 40; i++) sim.step();
+    expect(tc.garrisonedCount).toBe(3);
+
+    const ownTcSnap = sim.getSnapshot(1).buildings.find((b) => b.id === tc.id)!;
+    expect(ownTcSnap.garrisonedPreview?.length).toBe(3);
+
+    // Click individual tile for u2!
+    sim.applyCommand(1, { type: 'ungarrison_unit', buildingId: tc.id, unitId: u2.id });
+    sim.step();
+    expect(tc.garrisonedCount).toBe(2);
+    expect(u2.garrisonedInBuildingId).toBeUndefined();
+    expect(u1.garrisonedInBuildingId).toBe(tc.id);
+    expect(u3.garrisonedInBuildingId).toBe(tc.id);
+  });
 });

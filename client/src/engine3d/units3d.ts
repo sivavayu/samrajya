@@ -130,7 +130,7 @@ export class Units3DManager {
             ? u.carryType
             : '';
 
-      const key = `${u.type}|${teamColor}|t${upgradeTier}|c${carryTag}|o${u.ownerId > 0 ? 1 : 0}`;
+      const key = `${u.type}|${teamColor}|t${upgradeTier}|c${carryTag}|g${u.gender === 'female' ? 'f' : 'm'}|o${u.ownerId > 0 ? 1 : 0}`;
       let rig = this.rigs.get(u.id);
 
       if (!rig || rig.key !== key) {
@@ -1367,13 +1367,28 @@ export class Units3DManager {
     bodyGroup.add(upperTorso);
     rig.upperTorso = upperTorso;
 
+    const isFemaleKisan = Boolean(def.canGather && u.gender === 'female');
+
     if (def.canGather) {
-      // Historical Indian Kisan: natural off-white draped dhoti/kurta, leather kamarband sash, diagonal silk uttariya shawl & Pagri turban!
-      add(upperTorso, this.meshes.jamaSkirt, linenMat, 0, 0.05, 0);
-      add(upperTorso, this.meshes.torsoKisan, linenMat, 0, 0, 0);
-      add(upperTorso, this.meshes.waistSash, leatherMat, 0, 0, 0);
-      const shawl = add(upperTorso, this.meshes.chestPlate, teamMat, 0, 0.02, 0);
-      shawl.scale.set(0.92, 0.68, 0.96);
+      if (isFemaleKisan) {
+        // Historical Indian Female Kisan (Kisani): graceful pleated silk Saree skirt with golden zari hem, fitted choli blouse & diagonal pallu drape!
+        const sareeSkirt = add(upperTorso, new THREE.CylinderGeometry(0.115, 0.215, 0.44, 12), teamMat, 0, -0.15, 0);
+        void sareeSkirt;
+        add(upperTorso, new THREE.TorusGeometry(0.205, 0.016, 6, 14), goldMat, 0, -0.35, 0).rotation.x = Math.PI * 0.5;
+        const choli = add(upperTorso, this.meshes.torsoKisan, linenMat, 0, 0.01, 0);
+        choli.scale.set(0.86, 0.94, 0.86);
+        add(upperTorso, this.meshes.waistSash, goldMat, 0, 0.02, 0).scale.set(0.92, 0.72, 0.92);
+        // Diagonal draped Saree pallu across torso & over left shoulder!
+        const pallu = add(upperTorso, new THREE.BoxGeometry(0.22, 0.34, 0.19), teamMat, -0.02, 0.19, 0.01);
+        pallu.rotation.z = 0.28;
+      } else {
+        // Historical Indian Male Kisan: natural off-white draped dhoti/kurta, leather kamarband sash, diagonal silk uttariya shawl & Pagri turban!
+        add(upperTorso, this.meshes.jamaSkirt, linenMat, 0, 0.05, 0);
+        add(upperTorso, this.meshes.torsoKisan, linenMat, 0, 0, 0);
+        add(upperTorso, this.meshes.waistSash, leatherMat, 0, 0, 0);
+        const shawl = add(upperTorso, this.meshes.chestPlate, teamMat, 0, 0.02, 0);
+        shawl.scale.set(0.92, 0.68, 0.96);
+      }
     } else {
       // Historical Medieval Indian Warrior: flared Jama tunic, contoured Wootz breastplate, pauldrons & flowing cape!
       add(upperTorso, this.meshes.jamaSkirt, linenMat, 0, 0.06, 0);
@@ -1394,21 +1409,31 @@ export class Units3DManager {
       }
     }
 
-    // Sculpted Anatomical Head + Facial Brow, Eyes & Indian Mustache/Beard + Wrapped Pagri / Khula-Khud Helmet!
+    // Sculpted Anatomical Head + Facial Features + Headgear / Braided Juda Hair Bun!
     const headBaseY = 0.50;
     add(upperTorso, this.meshes.headSculpt, skinMat, 0, headBaseY, 0);
-    // Subtle dark brows & sculpted mustache/beard so close-ups look genuinely human (ZERO blank egg heads!)
-    add(upperTorso, new THREE.BoxGeometry(0.068, 0.012, 0.02), darkMat, 0, headBaseY + 0.016, 0.072);
-    const beard = add(upperTorso, new THREE.SphereGeometry(0.056, 8, 6), darkMat, 0, headBaseY - 0.044, 0.036);
-    beard.scale.set(1.05, 0.72, 0.85);
-    if (def.canGather || upgradeTier === 0 || u.type === 'healer') {
-      add(upperTorso, this.meshes.pagriTurban, teamMat, 0, headBaseY + 0.008, 0);
-      if (!def.canGather) {
-        add(upperTorso, this.meshes.kalgiPlume, goldMat, 0, headBaseY + 0.145, 0.07);
-      }
+    // Subtle dark brows
+    add(upperTorso, new THREE.BoxGeometry(0.064, 0.011, 0.02), darkMat, 0, headBaseY + 0.016, 0.072);
+    if (isFemaleKisan) {
+      // Female Kisan: glossy dark hair crown, traditional Indian braided juda bun + white jasmine gajra garland + crimson bindi!
+      const hairCap = add(upperTorso, new THREE.SphereGeometry(0.095, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.62), darkMat, 0, headBaseY + 0.012, -0.01);
+      void hairCap;
+      add(upperTorso, new THREE.SphereGeometry(0.062, 10, 8), darkMat, 0, headBaseY - 0.012, -0.095);
+      add(upperTorso, new THREE.TorusGeometry(0.056, 0.014, 6, 12), linenMat, 0, headBaseY - 0.012, -0.088);
+      // Traditional tiny vermilion forehead bindi
+      add(upperTorso, new THREE.SphereGeometry(0.012, 6, 5), new THREE.MeshBasicMaterial({ color: '#d92b2b' }), 0, headBaseY + 0.028, 0.084);
     } else {
-      add(upperTorso, this.meshes.khulaKhudHelm, upgradeTier === 2 ? goldMat : steelMat, 0, headBaseY + 0.01, 0);
-      add(upperTorso, this.meshes.kalgiPlume, teamMat, 0, headBaseY + 0.16, 0.05);
+      const beard = add(upperTorso, new THREE.SphereGeometry(0.056, 8, 6), darkMat, 0, headBaseY - 0.044, 0.036);
+      beard.scale.set(1.05, 0.72, 0.85);
+      if (def.canGather || upgradeTier === 0 || u.type === 'healer') {
+        add(upperTorso, this.meshes.pagriTurban, teamMat, 0, headBaseY + 0.008, 0);
+        if (!def.canGather) {
+          add(upperTorso, this.meshes.kalgiPlume, goldMat, 0, headBaseY + 0.145, 0.07);
+        }
+      } else {
+        add(upperTorso, this.meshes.khulaKhudHelm, upgradeTier === 2 ? goldMat : steelMat, 0, headBaseY + 0.01, 0);
+        add(upperTorso, this.meshes.kalgiPlume, teamMat, 0, headBaseY + 0.16, 0.05);
+      }
     }
 
     // === 2-SEGMENT ARTICULATED RIGHT ARM + BESPOKE WEAPONS / 6 VILLAGER TOOLS ===

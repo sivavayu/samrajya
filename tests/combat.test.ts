@@ -294,4 +294,31 @@ describe('Chaturanga Combat Counters, Unique Units & Tactical Abilities', () => 
     expect(maxProjectiles).toBeGreaterThanOrEqual(2);
     expect(enemy.hp).toBeLessThan(enemy.maxHp);
   });
+
+  it('keeps Kisans fighting when explicitly commanded to attack (never auto-flees upon taking damage)', () => {
+    const sim = createDuelSim('kakatiya', 'chola');
+    const braveKisan = sim.createUnit(1, 'villager', 26, 30);
+    const enemy = sim.createUnit(2, 'paik', 27.2, 30);
+
+    sim.applyCommand(1, {
+      type: 'attack',
+      unitIds: [braveKisan.id],
+      targetId: enemy.id,
+      isBuilding: false,
+    });
+    sim.applyCommand(2, {
+      type: 'attack',
+      unitIds: [enemy.id],
+      targetId: braveKisan.id,
+      isBuilding: false,
+    });
+
+    for (let t = 0; t < 35; t++) sim.step();
+
+    // Kisan took damage from the enemy Paik, yet stayed on 'attack_unit' and hit back instead of fleeing!
+    expect(braveKisan.hp).toBeLessThan(braveKisan.maxHp);
+    expect(braveKisan.order.type).toBe('attack_unit');
+    expect(braveKisan.fleeUntil).toBeUndefined();
+    expect(enemy.hp).toBeLessThan(enemy.maxHp);
+  });
 });

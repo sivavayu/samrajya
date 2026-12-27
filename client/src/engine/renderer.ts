@@ -367,7 +367,7 @@ export class IsoRenderer {
     this.drawProjectiles(ctx, map, snapshot, cam);
 
     // 6. Combat & Economy Visual Effects (Drop-off numbers, Trample Shockwaves, Explosions, Falling Units)
-    this.drawSimEffects(ctx, map, snapshot, cam);
+    this.drawSimEffects(ctx, map, snapshot, viewerPlayerId, cam);
 
     // 7. Dynamic Particles & High-Soaring Ambient Birds
     this.vfx.drawParticlesAndAtmosphere(ctx, map, cam);
@@ -706,10 +706,12 @@ export class IsoRenderer {
     ctx: CanvasRenderingContext2D,
     map: MapGrid,
     snapshot: GameSnapshot,
+    viewerPlayerId: number,
     cam: CameraState,
   ): void {
     const z = cam.zoom;
     for (const fx of snapshot.effects) {
+      if (fx.ownerId !== undefined && fx.ownerId !== viewerPlayerId) continue;
       const age = snapshot.timeSec - fx.createdAt;
       if (age < 0 || age > fx.duration) continue;
       const t = age / fx.duration;

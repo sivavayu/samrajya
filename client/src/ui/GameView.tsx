@@ -988,7 +988,8 @@ export const GameView: React.FC<GameViewProps> = ({
           {selectedUnits.length === 1 && (() => {
             const u = selectedUnits[0];
             const def = UNITS[u.type];
-            const isGatherer = !!(def.canGather || def.isFishGatherer);
+            const isOwnUnit = u.ownerId === playerId;
+            const isGatherer = isOwnUnit && !!(def.canGather || def.isFishGatherer);
             const ownerPlayer = snapshot.players.find((p) => p.id === u.ownerId);
             const carryCap = def.isFishGatherer
               ? 18
@@ -1003,15 +1004,22 @@ export const GameView: React.FC<GameViewProps> = ({
               gold: 'Suvarna (Gold)',
               stone: 'Shila (Stone)',
             };
+            const unitDisplayName = u.heroName
+              ? `♛ ${u.heroName}`
+              : u.type === 'villager' && u.gender === 'female'
+                ? 'Kisan (Female)'
+                : def.name;
             const statusLabel =
               u.animState === 'gather'
-                ? `Harvesting ${u.lastGatherResource ?? 'resource'}`
+                ? isOwnUnit
+                  ? `Harvesting ${u.lastGatherResource ?? 'resource'}`
+                  : 'Working'
                 : u.animState === 'build'
                   ? 'Constructing'
                   : u.animState === 'attack'
                     ? 'In Combat'
                     : u.animState === 'move'
-                      ? u.returningToDropoff
+                      ? isOwnUnit && u.returningToDropoff
                         ? 'Delivering Cargo'
                         : 'Marching'
                       : 'Idle';
@@ -1020,7 +1028,7 @@ export const GameView: React.FC<GameViewProps> = ({
                 <div className="inspector-title">
                   <span className="portrait-badge">
                     <UnitEmblem type={u.type} size={22} />
-                    <strong>{u.heroName ? `♛ ${u.heroName}` : def.name}</strong>
+                    <strong>{unitDisplayName}</strong>
                   </span>
                   <span className="pill">{statusLabel}</span>
                 </div>
@@ -1164,27 +1172,120 @@ export const GameView: React.FC<GameViewProps> = ({
                     {b.townBellActive && <span style={{ color: '#ffb84d' }}>🔔 Town Bell Active</span>}
                   </div>
                 )}
-                {b.queue.length > 0 && (
-                  <div className="queue-strip">
-                    {b.queue.map((q, idx) => (
+                {b.ownerId === playerId && b.garrisonedPreview && b.garrisonedPreview.length > 0 && (
+                  <div className="garrison-panel">
+                    <div className="garrison-panel-head">
+                      <span className="tiny muted">Click a unit tile to ungarrison individually:</span>
                       <button
-                        key={idx}
-                        className="queue-pill"
-                        title="Click to cancel & refund"
-                        onClick={() =>
-                          onCommand({ type: 'cancel_queue', buildingId: b.id, index: idx })
-                        }
+                        className="garrison-all-mini"
+                        onClick={() => {
+                          onCommand({ type: 'ungarrison', buildingId: b.id });
+                          soundEngine.play('click');
+                        }}
                       >
-                        {q.kind === 'unit'
-                          ? UNITS[q.id as UnitTypeId].name
-                          : q.kind === 'tech'
-                            ? TECHS[q.id as TechId].name
-                            : `Era ${q.id.replace('era_', '')}`}{' '}
-                        {idx === 0 ? `${Math.round((q.progress / q.duration) * 100)}%` : ''}
+                        Ungarrison All [G]
                       </button>
-                    ))}
+                    </div>
+                    <div className="garrison-tile-grid">
+                      {b.garrisonedPreview.map((gu) => (
+                        <button
+                          key={gu.id}
+                          className="garrison-unit-tile"
+                          title={`Click to ungarrison ${gu.heroName ?? (gu.type === 'villager' && gu.gender === 'female' ? 'Kisan (Female)' : UNITS[gu.type].name)} (${Math.ceil(gu.hp)}/${gu.maxHp} HP)`}
+                          onClick={() => {
+                            onCommand({
+                              type: 'ungarrison_unit',
+                              buildingId: b.id,
+                              unitId: gu.id,
+                            });
+                            soundEngine.play('click');
+                          }}
+                        >
+                          <span className="garrison-tile-top">
+                            <UnitEmblem type={gu.type} size={13} />
+                            <span>
+                              {gu.heroName
+                                ? gu.heroName.split(' ')[0]
+                                : gu.type === 'villager' && gu.gender === 'female'
+                                  ? 'Kisani'
+                                  : UNITS[gu.type].name.split(' ')[0]}
+                            </span>
+                          </span>
+                          <div className="mini-hp">
+                            <div style={{ width: `${Math.max(4, (gu.hp / Math.max(1, gu.maxHp)) * 100)}%` }} />
+                          </div>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
+                {b.queue.length > 0 && (() => {
+                  const activeItem = b.queue[0];
+                  const activePct = Math.max(
+                    0,
+                    Math.min(100, Math.round((activeItem.progress / Math.max(0.01, activeItem.duration)) * 100)),
+                  );
+                  const activeName =
+                    activeItem.kind === 'unit'
+                      ? UNITS[activeItem.id as UnitTypeId].name
+                      : activeItem.kind === 'tech'
+                        ? TECHS[activeItem.id as TechId].name
+                        : ERAS[Number(activeItem.id.replace('era_', '')) as EraNumber]?.name ?? 'Advancing Era';
+                  const activeVerb =
+                    activeItem.kind === 'unit'
+                      ? 'Training'
+                      : activeItem.kind === 'tech'
+                        ? 'Researching'
+                        : 'Advancing';
+                  return (
+                    <div className="prod-queue-box">
+                      <div className="prod-progress-bar">
+                        <div className="prod-progress-fill" style={{ width: `${activePct}%` }} />
+                        <span className="prod-progress-label">
+                          {activeItem.kind === 'unit' && (
+                            <UnitEmblem type={activeItem.id as UnitTypeId} size={13} />
+                          )}
+                          <span>
+                            {activeVerb} <strong>{activeName}</strong> · {activePct}%
+                          </span>
+                        </span>
+                      </div>
+                      <div className="queue-strip">
+                        {b.queue.map((q, idx) => {
+                          const qPct =
+                            idx === 0
+                              ? activePct
+                              : 0;
+                          return (
+                            <button
+                              key={idx}
+                              className={`queue-pill ${idx === 0 ? 'queue-active' : ''}`}
+                              title="Click to cancel & refund"
+                              onClick={() =>
+                                onCommand({ type: 'cancel_queue', buildingId: b.id, index: idx })
+                              }
+                            >
+                              {idx === 0 && (
+                                <span
+                                  className="queue-pill-bg"
+                                  style={{ width: `${qPct}%` }}
+                                />
+                              )}
+                              <span className="queue-pill-txt">
+                                {q.kind === 'unit'
+                                  ? UNITS[q.id as UnitTypeId].name
+                                  : q.kind === 'tech'
+                                    ? TECHS[q.id as TechId].name
+                                    : `Era ${q.id.replace('era_', '')}`}
+                                {idx === 0 ? ` ${qPct}%` : ''}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
                 <p className="tiny muted">{def.description}</p>
               </div>
             );
@@ -1195,10 +1296,9 @@ export const GameView: React.FC<GameViewProps> = ({
               <strong>AoE II:DE Controls &amp; Hotkeys</strong>
               <p className="tiny muted">
                 <strong>Q W E R / A S D F</strong> Build, Train &amp; Research Grid · <strong>Z</strong> Patrol ·{' '}
-                <strong>A</strong> Attack-Move · <strong>T</strong> Garrison · <strong>B</strong> Town Bell ·{' '}
+                <strong>A</strong> Attack-Move · <strong>Shift+Right-Click / T</strong> Garrison · <strong>B</strong> Town Bell ·{' '}
                 <strong>G/U</strong> Ungarrison · <strong>H</strong> Citadel · <strong>.</strong> Idle Kisan ·{' '}
-                <strong>,</strong> Idle Army · <strong>Space</strong> Last Alert · <strong>F5</strong> Tech Tree ·{' '}
-                Drag-place Walls!
+                <strong>,</strong> Idle Army · <strong>Space</strong> Last Alert · <strong>F5</strong> Tech Tree!
               </p>
             </div>
           )}

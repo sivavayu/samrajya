@@ -615,9 +615,10 @@ export class Renderer3D {
       }
     }
 
-    // E. Floating Economy Drop-Off, Sheep Claim & Tactical Ability Popups!
+    // E. Floating Economy Drop-Off, Sheep Claim & Tactical Ability Popups (NEVER show enemy resource numbers!)
     for (const fx of snapshot.effects) {
       if (!fx.label || fx.kind === 'unit_death') continue;
+      if (fx.ownerId !== undefined && fx.ownerId !== viewerPlayerId) continue;
       const age = snapshot.timeSec - fx.createdAt;
       if (age < 0 || age > fx.duration) continue;
       const t = age / fx.duration;
@@ -820,10 +821,12 @@ export class Renderer3D {
           title = `${civBuildingName} (🛡 ${b.garrisonedCount}/${def.garrisonCapacity} Garrisoned)`;
           sub =
             overlay.selectedUnitIds.size > 0
-              ? 'Right-click to garrison Kisans/foot troops inside for shelter & extra arrows'
+              ? def.dropoffFor
+                ? 'Right-click to drop off resources · Shift+Right-click (or T) to garrison inside'
+                : 'Shift+Right-click (or T) to garrison units inside for shelter & extra arrows'
               : b.type === 'rajadhani'
-                ? 'Click to select · Press B for Town Bell · Press U to Ungarrison'
-                : 'Click to select · Press U to Ungarrison';
+                ? 'Click to select · Press B for Town Bell · Press G/U or click unit tiles to Ungarrison'
+                : 'Click to select · Press G/U or click unit tiles to Ungarrison';
         } else if (b.ownerId !== viewerPlayerId) {
           title = `${civBuildingName} (${bOwner?.name ?? 'Enemy'})`;
           sub = `HP ${Math.ceil(b.hp)}/${b.maxHp} · Right-click to siege`;

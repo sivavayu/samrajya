@@ -485,7 +485,14 @@ export class RTSInputController {
         if (BUILDINGS[hb.type].isFarm && hb.built && hasVillager) {
           return 'gather';
         }
-        if (this.canAnySelectedUnitGarrisonIn(hb)) {
+        if (
+          hb.built &&
+          BUILDINGS[hb.type].dropoffFor &&
+          ownedUnits.some((u) => (UNITS[u.type].canGather || UNITS[u.type].isFishGatherer) && u.carryAmount > 0.1)
+        ) {
+          return 'gather';
+        }
+        if (this.garrisonMode && this.canAnySelectedUnitGarrisonIn(hb)) {
           return 'garrison';
         }
       }
@@ -888,11 +895,25 @@ export class RTSInputController {
         this.speakForUnitIds(unitIds, 'move');
         return;
       }
-      if (this.canAnySelectedUnitGarrisonIn(hitBuilding)) {
+      // Shift + Right-Click garrisons walking land units inside friendly Rajadhani / Castle / Burj!
+      if (e.shiftKey && this.canAnySelectedUnitGarrisonIn(hitBuilding)) {
         this.callbacks.onCommand({ type: 'garrison', unitIds, buildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('rally', bcx, bcy, hitBuilding.id);
         soundEngine.play('click');
         this.speakForUnitIds(unitIds, 'garrison');
+        return;
+      }
+      // Normal Right-Click on any friendly drop-off building (Rajadhani, Dhanagar, Baoli, Karkhana, Bandar) deposits carried resources!
+      if (
+        hitBuilding.built &&
+        BUILDINGS[hitBuilding.type].dropoffFor &&
+        BUILDINGS[hitBuilding.type].dropoffFor!.length > 0 &&
+        ownedUnits.some((u) => UNITS[u.type].canGather || UNITS[u.type].isFishGatherer)
+      ) {
+        this.callbacks.onCommand({ type: 'dropoff', unitIds, buildingId: hitBuilding.id });
+        this.callbacks.onOrderIndicator?.('gather', bcx, bcy, hitBuilding.id);
+        soundEngine.play('gather');
+        this.speakForUnitIds(unitIds, 'move');
         return;
       }
     }
@@ -1295,7 +1316,7 @@ export class RTSInputController {
       }
     }
     if (lead) {
-      voiceEngine.speak(lead.type, action, owner?.civ);
+      voiceEngine.speak(lead.type, action, owner?.civ, lead.gender);
     }
   }
 

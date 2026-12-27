@@ -248,7 +248,8 @@ export interface UnitOrder {
   targetX?: number;
   targetY?: number;
   targetId?: number;
-  secondaryBuildingId?: number; // trade route home/target
+  secondaryBuildingId?: number; // trade route home/target or farm building
+  dropoffBuildingId?: number; // explicit drop-off building from right-click
   patrolFromX?: number;
   patrolFromY?: number;
   patrolToX?: number;
@@ -260,6 +261,7 @@ export interface UnitOrder {
 export interface UnitState {
   id: number;
   type: UnitTypeId;
+  gender?: 'male' | 'female';
   ownerId: number;
   x: number;
   y: number;
@@ -303,6 +305,15 @@ export interface ProductionItem {
   cost: ResourceStock;
 }
 
+export interface GarrisonedUnitPreview {
+  id: number;
+  type: UnitTypeId;
+  gender?: 'male' | 'female';
+  hp: number;
+  maxHp: number;
+  heroName?: string;
+}
+
 export interface BuildingState {
   id: number;
   type: BuildingTypeId;
@@ -322,6 +333,7 @@ export interface BuildingState {
   garrisonedRelics: number;
   garrisonedCount: number;
   garrisonedUnitIds?: number[];
+  garrisonedPreview?: GarrisonedUnitPreview[];
   townBellActive?: boolean;
   isKeyObjective?: boolean;
   lastHitTime?: number;
@@ -392,6 +404,7 @@ export interface VisualEffect {
   duration: number;
   color: string;
   label?: string;
+  ownerId?: number;
 }
 
 export interface PlayerStats {
@@ -515,6 +528,8 @@ export type GameCommand =
   | { type: 'trade_route'; unitIds: number[]; targetBuildingId: number }
   | { type: 'garrison'; unitIds: number[]; buildingId: number }
   | { type: 'ungarrison'; buildingId: number }
+  | { type: 'ungarrison_unit'; buildingId: number; unitId: number }
+  | { type: 'dropoff'; unitIds: number[]; buildingId: number }
   | { type: 'ring_town_bell'; buildingId: number; active?: boolean }
   | { type: 'resign' };
 

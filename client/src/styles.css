@@ -2288,6 +2288,139 @@ select:focus {
   line-height: 1.42;
 }
 
+/* === HIGH-CONTRAST TRAINING PROGRESS BAR & INDIVIDUAL GARRISON TILES === */
+.prod-queue-box {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prod-progress-bar {
+  position: relative;
+  height: 20px;
+  border-radius: 6px;
+  background: #100d09;
+  border: 1.5px solid rgba(255, 214, 102, 0.55);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.prod-progress-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: linear-gradient(90deg, #1b9e5a 0%, #39cc74 55%, #f5c94c 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transition: width 0.14s linear;
+}
+
+.prod-progress-label {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #ffffff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.96), 0 0 6px rgba(0, 0, 0, 0.9);
+}
+
+.queue-pill {
+  position: relative;
+  overflow: hidden;
+}
+
+.queue-pill.queue-active {
+  border-color: #ffd866 !important;
+  background: #17120c !important;
+}
+
+.queue-pill-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: linear-gradient(90deg, rgba(35, 178, 98, 0.72), rgba(240, 196, 68, 0.72));
+  pointer-events: none;
+}
+
+.queue-pill-txt {
+  position: relative;
+  z-index: 1;
+  color: #fff8e6;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+}
+
+.garrison-panel {
+  margin-top: 4px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: rgba(14, 10, 7, 0.85);
+  border: 1px solid rgba(212, 160, 55, 0.32);
+}
+
+.garrison-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.garrison-all-mini {
+  background: rgba(212, 160, 55, 0.2);
+  border: 1px solid rgba(255, 214, 102, 0.55);
+  color: #ffe599;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 5px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.garrison-all-mini:hover {
+  background: rgba(212, 160, 55, 0.36);
+}
+
+.garrison-tile-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 62px;
+  overflow-y: auto;
+}
+
+.garrison-unit-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px 6px;
+  min-width: 64px;
+  border-radius: 5px;
+  background: rgba(34, 25, 17, 0.95);
+  border: 1px solid rgba(212, 160, 55, 0.38);
+  color: #f8ecd2;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.garrison-unit-tile:hover {
+  border-color: #ffd866;
+  background: rgba(68, 48, 22, 0.95);
+}
+
+.garrison-tile-top {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 @media (max-width: 960px) {
   .campaign-track-switcher {
     grid-template-columns: 1fr;

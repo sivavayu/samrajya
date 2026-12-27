@@ -549,9 +549,11 @@ export class GameSimulation {
     const team = player?.team ?? 0;
     const domain = def.domain ?? 'land';
     const safe = this.nav.findNearestWalkable(x, y, team, 5, false, domain);
+    const id = this.nextEntityId++;
     const unit: UnitState = {
-      id: this.nextEntityId++,
+      id,
       type,
+      gender: type === 'villager' ? (id % 2 === 0 ? 'female' : 'male') : undefined,
       ownerId,
       x: Math.max(0.5, Math.min(this.map.width - 0.5, safe.x + 0.5)),
       y: Math.max(0.5, Math.min(this.map.height - 0.5, safe.y + 0.5)),
@@ -1271,6 +1273,44 @@ export class GameSimulation {
         const restoreWork = !!b.townBellActive;
         b.townBellActive = false;
         this.ejectAllGarrisoned(b, restoreWork);
+        break;
+      }
+
+      case 'ungarrison_unit': {
+        const b = this.buildings.get(cmd.buildingId);
+        if (!b || b.ownerId !== playerId || b.hp <= 0) break;
+        this.ejectSingleGarrisoned(b, cmd.unitId, false);
+        if ((b.garrisonedCount ?? 0) === 0) b.townBellActive = false;
+        break;
+      }
+
+      case 'dropoff': {
+        const b = this.buildings.get(cmd.buildingId);
+        if (!b || b.hp <= 0 || !b.built || !this.isAlly(playerId, b.ownerId)) break;
+        const bDef = BUILDINGS[b.type];
+        if (!bDef.dropoffFor || bDef.dropoffFor.length === 0) break;
+        const bx = b.tileX + b.size * 0.5;
+        const by = b.tileY + b.size * 0.5;
+        const units = this.getOwnedUnits(playerId, cmd.unitIds);
+        for (const u of units) {
+          const uDef = UNITS[u.type];
+          if (!uDef.canGather && !uDef.isFishGatherer) continue;
+          const domain = uDef.domain ?? 'land';
+          if (u.carryAmount > 0 && u.carryType && bDef.dropoffFor.includes(u.carryType)) {
+            u.returningToDropoff = true;
+            if (u.order.type === 'gather') {
+              u.order.dropoffBuildingId = b.id;
+            } else {
+              u.order = { type: 'gather', dropoffBuildingId: b.id };
+            }
+            u.path = this.nav.findPath(u.x, u.y, bx, by, player.team, 6000, false, domain);
+          } else {
+            // Walk close to the dropoff building cleanly
+            u.order = { type: 'move', targetX: bx, targetY: by };
+            u.returningToDropoff = false;
+            u.path = this.nav.findPath(u.x, u.y, bx, by, player.team, 6000, false, domain);
+          }
+        }
         break;
       }
 
@@ -2576,14 +2616,24 @@ export class GameSimulation {
     if (u.returningToDropoff || u.carryAmount >= carryCap) {
       u.returningToDropoff = true;
       const rType = u.carryType ?? u.lastGatherResource ?? 'food';
-      const dropoff = isBoat
-        ? this.findNearestFriendlyBuilding(
-            player.id,
-            u.x,
-            u.y,
-            (b) => b.built && !!BUILDINGS[b.type].isDock,
-          )
-        : this.findNearestDropoff(player.id, u.x, u.y, rType);
+      const explicitDropoff =
+        u.order.dropoffBuildingId !== undefined
+          ? this.buildings.get(u.order.dropoffBuildingId)
+          : undefined;
+      const dropoff =
+        explicitDropoff &&
+        explicitDropoff.hp > 0 &&
+        explicitDropoff.built &&
+        this.isAlly(player.id, explicitDropoff.ownerId)
+          ? explicitDropoff
+          : isBoat
+            ? this.findNearestFriendlyBuilding(
+                player.id,
+                u.x,
+                u.y,
+                (b) => b.built && !!BUILDINGS[b.type].isDock,
+              )
+            : this.findNearestDropoff(player.id, u.x, u.y, rType);
       if (!dropoff) {
         u.order = { type: 'idle' };
         return;
@@ -2611,6 +2661,7 @@ export class GameSimulation {
             };
             this.addEffect({
               kind: 'resource_dropoff',
+              ownerId: player.id,
               x: dx,
               y: dy,
               radius: 0.5,
@@ -2621,7 +2672,12 @@ export class GameSimulation {
           }
         }
         u.returningToDropoff = false;
+        u.order.dropoffBuildingId = undefined;
         u.path = [];
+        if (u.order.targetId === undefined && u.order.secondaryBuildingId === undefined) {
+          u.order = { type: 'idle' };
+          return;
+        }
         // Refresh clean open perimeter slot when heading back out to work!
         if (!isBoat && u.order.secondaryBuildingId === undefined && u.order.targetId !== undefined) {
           const prevNode = this.resources.get(u.order.targetId);
@@ -3811,11 +3867,15 @@ export class GameSimulation {
     // Rally ENTIRE nearby allied army in the vicinity to fight back!
     this.alertNearbyAllies(vPlayer.id, attacker, victim.x, victim.y, 13.5);
 
-    // Villager Self-Preservation: Kisans NEVER stand still and die when raided — flee to safety / garrison!
+    // Villager Self-Preservation: Idle/gathering Kisans flee to safety when raided,
+    // BUT Kisans explicitly commanded to ATTACK stand their ground and fight!
     if (
       victim.hp > 0 &&
       victim.type === 'villager' &&
       victim.order.type !== 'garrison' &&
+      victim.order.type !== 'attack_unit' &&
+      victim.order.type !== 'attack_building' &&
+      victim.order.type !== 'attack_move' &&
       (victim.fleeUntil ?? 0) < this.timeSec
     ) {
       victim.fleeUntil = this.timeSec + 3.2;
@@ -3935,6 +3995,7 @@ export class GameSimulation {
     if (this.tick % 4 === 0) {
       this.addEffect({
         kind: 'chauth_gold',
+        ownerId: attacker.id,
         x,
         y,
         radius: 0.6,
@@ -4592,42 +4653,58 @@ export class GameSimulation {
     b.garrisonedCount = b.garrisonedUnitIds.length;
   }
 
-  private ejectAllGarrisoned(b: BuildingState, resumeSavedWork: boolean): void {
-    const ids = b.garrisonedUnitIds ? [...b.garrisonedUnitIds] : [];
-    b.garrisonedUnitIds = [];
-    b.garrisonedCount = 0;
-    if (ids.length === 0) return;
+  private ejectSingleGarrisoned(
+    b: BuildingState,
+    unitId: number,
+    resumeSavedWork: boolean,
+    slotIdx = 0,
+    slotCount = 1,
+  ): void {
+    if (!b.garrisonedUnitIds) return;
+    const idxInArr = b.garrisonedUnitIds.indexOf(unitId);
+    if (idxInArr < 0) return;
+    b.garrisonedUnitIds.splice(idxInArr, 1);
+    b.garrisonedCount = b.garrisonedUnitIds.length;
 
+    const u = this.units.get(unitId);
+    if (!u || u.hp <= 0) return;
     const owner = this.players.get(b.ownerId);
     const team = owner?.team ?? 1;
     const cx = b.tileX + b.size * 0.5;
     const cy = b.tileY + b.size * 0.5;
     const baseAng = Math.atan2(b.rallyY - cy, b.rallyX - cx);
+    const ang = baseAng + (slotIdx - (slotCount - 1) * 0.5) * 0.42;
+    const spawnX = cx + Math.cos(ang) * (b.size * 0.5 + 0.75);
+    const spawnY = cy + Math.sin(ang) * (b.size * 0.5 + 0.75);
+    const safe = this.nav.findNearestWalkable(spawnX, spawnY, team, 5, false, 'land');
+    u.garrisonedInBuildingId = undefined;
+    u.x = Math.max(0.5, Math.min(this.map.width - 0.5, safe.x + 0.5));
+    u.y = Math.max(0.5, Math.min(this.map.height - 0.5, safe.y + 0.5));
+    u.path = [];
 
-    ids.forEach((uid, idx) => {
-      const u = this.units.get(uid);
-      if (!u || u.hp <= 0) return;
-      u.garrisonedInBuildingId = undefined;
-      const ang = baseAng + (idx - (ids.length - 1) * 0.5) * 0.42;
-      const spawnX = cx + Math.cos(ang) * (b.size * 0.5 + 0.75);
-      const spawnY = cy + Math.sin(ang) * (b.size * 0.5 + 0.75);
-      const safe = this.nav.findNearestWalkable(spawnX, spawnY, team, 5, false, 'land');
-      u.x = Math.max(0.5, Math.min(this.map.width - 0.5, safe.x + 0.5));
-      u.y = Math.max(0.5, Math.min(this.map.height - 0.5, safe.y + 0.5));
-      u.path = [];
-
-      if (resumeSavedWork && u.savedOrderBeforeBell && u.savedOrderBeforeBell.type !== 'idle') {
-        u.order = { ...u.savedOrderBeforeBell };
-        u.savedOrderBeforeBell = undefined;
+    if (resumeSavedWork && u.savedOrderBeforeBell && u.savedOrderBeforeBell.type !== 'idle') {
+      u.order = { ...u.savedOrderBeforeBell };
+      u.savedOrderBeforeBell = undefined;
+    } else {
+      u.savedOrderBeforeBell = undefined;
+      if (Math.hypot(b.rallyX - u.x, b.rallyY - u.y) > 1.6) {
+        u.order = { type: 'move', targetX: b.rallyX, targetY: b.rallyY };
+        u.path = this.nav.findPath(u.x, u.y, b.rallyX, b.rallyY, team, 4000, false, 'land');
       } else {
-        u.savedOrderBeforeBell = undefined;
-        if (Math.hypot(b.rallyX - u.x, b.rallyY - u.y) > 1.6) {
-          u.order = { type: 'move', targetX: b.rallyX, targetY: b.rallyY };
-          u.path = this.nav.findPath(u.x, u.y, b.rallyX, b.rallyY, team, 4000, false, 'land');
-        } else {
-          u.order = { type: 'idle' };
-        }
+        u.order = { type: 'idle' };
       }
+    }
+  }
+
+  private ejectAllGarrisoned(b: BuildingState, resumeSavedWork: boolean): void {
+    const ids = b.garrisonedUnitIds ? [...b.garrisonedUnitIds] : [];
+    if (ids.length === 0) {
+      b.garrisonedUnitIds = [];
+      b.garrisonedCount = 0;
+      return;
+    }
+    ids.forEach((uid, idx) => {
+      this.ejectSingleGarrisoned(b, uid, resumeSavedWork, idx, ids.length);
     });
   }
 
@@ -5257,7 +5334,13 @@ export class GameSimulation {
         this.isAlly(viewer!.id, u.ownerId) ||
         this.fog.isVisible(viewerTeam, u.x, u.y)
       ) {
-        unitsOut.push({ ...u, path: [] }); // omit full A* path array from network payload
+        // Never leak enemy villager resource carry amounts to opponents!
+        const hideCarry = Boolean(viewer && !this.isAlly(viewer.id, u.ownerId));
+        unitsOut.push(
+          hideCarry
+            ? { ...u, path: [], carryAmount: 0, carryType: undefined }
+            : { ...u, path: [] },
+        );
       }
     }
 
@@ -5271,7 +5354,26 @@ export class GameSimulation {
         this.isAlly(viewer!.id, b.ownerId) ||
         this.fog.isExplored(viewerTeam, cx, cy)
       ) {
-        buildingsOut.push(b);
+        if (
+          (!viewer || b.ownerId === viewer.id) &&
+          b.garrisonedUnitIds &&
+          b.garrisonedUnitIds.length > 0
+        ) {
+          const garrisonedPreview = b.garrisonedUnitIds
+            .map((gid) => this.units.get(gid))
+            .filter((gu): gu is UnitState => Boolean(gu && gu.hp > 0))
+            .map((gu) => ({
+              id: gu.id,
+              type: gu.type,
+              gender: gu.gender,
+              hp: gu.hp,
+              maxHp: gu.maxHp,
+              heroName: gu.heroName,
+            }));
+          buildingsOut.push({ ...b, garrisonedPreview });
+        } else {
+          buildingsOut.push(b);
+        }
       }
     }
 
@@ -5282,6 +5384,14 @@ export class GameSimulation {
         resourcesOut.push(r);
       }
     }
+
+    // Never expose enemy resource dropoff numbers (+12 Anna / Wood) or enemy Chauth popups!
+    const filteredEffects = this.effects.filter((fx) => {
+      if (fx.ownerId !== undefined && viewer && fx.ownerId !== viewer.id) {
+        return false;
+      }
+      return true;
+    });
 
     const filteredEvents = eventsForTick.filter(
       (ev) => !ev.playerId || revealAll || ev.playerId === viewer?.id,
@@ -5307,7 +5417,7 @@ export class GameSimulation {
       buildings: buildingsOut,
       resources: resourcesOut,
       projectiles: this.projectiles,
-      effects: this.effects,
+      effects: filteredEffects,
       events: filteredEvents,
       timeline: this.timeline,
       fog: viewer ? this.fog.getSnapshot(viewerTeam) : undefined,
