@@ -30,6 +30,7 @@ import type {
   UnitState,
   UnitTypeId,
   VisualEffect,
+  WonderCountdownInfo,
 } from '../types.js';
 import { FogOfWar } from './fogOfWar.js';
 import { NavigationGrid, SpatialHash } from './pathfinding.js';
@@ -79,6 +80,7 @@ export class GameSimulation {
   timeSec = 0;
   winnerTeam: number | null = null;
   victoryReason?: string;
+  wonderCountdown: WonderCountdownInfo | null = null;
 
   players = new Map<number, PlayerState>();
   units = new Map<number, UnitState>();
@@ -445,6 +447,7 @@ export class GameSimulation {
     const cost: ResourceStock = { ...def.cost };
     let mult = 1;
     if (type === 'baoli') mult *= 1 - civ.bonuses.eriCostDiscount;
+    if (type === 'bandar') mult *= 1 - civ.bonuses.dockDiscount;
     if (def.isFortification) mult *= 1 - civ.bonuses.fortificationDiscount;
     cost.food = Math.round(cost.food * mult);
     cost.wood = Math.round(cost.wood * mult);
@@ -944,7 +947,27 @@ export class GameSimulation {
           u.returningToDropoff = false;
           u.path = this.nav.findPath(u.x, u.y, cx, cy, player.team);
         }
-        this.pushEvent({ playerId, kind: 'sfx', sfx: 'build', x: cx, y: cy });
+        if (def.isWonder) {
+          const civ = CIVILIZATIONS[player.civ];
+          this.pushEvent({
+            kind: 'era_advance',
+            sfx: 'conch',
+            message: `${player.name} has begun constructing the ${civ.wonderName}!`,
+            x: cx,
+            y: cy,
+          });
+          this.addEffect({
+            kind: 'era_up',
+            x: cx,
+            y: cy,
+            radius: 3.4,
+            duration: 1.8,
+            color: '#ffd65c',
+            label: `🏛 ${civ.wonderName}`,
+          });
+        } else {
+          this.pushEvent({ playerId, kind: 'sfx', sfx: 'build', x: cx, y: cy });
+        }
         break;
       }
 
@@ -1393,6 +1416,7 @@ export class GameSimulation {
     this.updateBuildings();
     this.updateUnits();
     this.updateProjectiles();
+    this.updateWonderCountdown();
 
     // Prune expired visual effects
     this.effects = this.effects.filter((fx) => this.timeSec - fx.createdAt < fx.duration);
@@ -1455,7 +1479,7 @@ export class GameSimulation {
       const def = BUILDINGS[b.type];
       p.popCap += def.popProvided;
       const civ = CIVILIZATIONS[p.civ];
-      if (civ.bonuses.mansabdariPopBonus > 0 && (b.type === 'rajadhani' || b.type === 'burj')) {
+      if (civ.bonuses.mansabdariPopBonus > 0 && (b.type === 'rajadhani' || b.type === 'burj' || b.type === 'castle')) {
         p.popCap += civ.bonuses.mansabdariPopBonus;
       }
     }
@@ -1521,9 +1545,9 @@ export class GameSimulation {
           const uDef = UNITS[item.id as UnitTypeId];
           if (uDef.branch === 'ashvarohi') speed *= civ.bonuses.cavalryTrainSpeed;
           if (def.isDock && player.civ === 'chola') speed *= 1.15; // Chola maritime dock training bonus
-          // Vijayanagara Nayankara Aura near Rajadhani or Burj
-          if (civ.bonuses.nayankaraAuraSpeed > 1 && def.category === 'military') {
-            if (this.hasNearbyBuilding(player.id, b.tileX + b.size / 2, b.tileY + b.size / 2, 9.5, (nb) => nb.built && (nb.type === 'rajadhani' || nb.type === 'burj'))) {
+          // Vijayanagara & Kakatiya Nayankara Aura near Rajadhani, Castle, or Burj
+          if (civ.bonuses.nayankaraAuraSpeed > 1 && (def.category === 'military' || def.isCastle)) {
+            if (this.hasNearbyBuilding(player.id, b.tileX + b.size / 2, b.tileY + b.size / 2, 10.0, (nb) => nb.built && (nb.type === 'rajadhani' || nb.type === 'burj' || nb.type === 'castle'))) {
               speed *= civ.bonuses.nayankaraAuraSpeed;
             }
           }
@@ -1543,9 +1567,9 @@ export class GameSimulation {
         }
       }
 
-      // Defensive tower / Rajadhani fire (garrisoned citizens/archers fire BONUS arrow volleys + heal inside!)
+      // Defensive tower / Castle / Rajadhani fire (garrisoned citizens/troops fire BONUS arrow volleys + heal inside!)
       if (b.garrisonedUnitIds && b.garrisonedUnitIds.length > 0 && this.tick % 10 === 0) {
-        const healTick = b.type === 'rajadhani' ? 1.5 : 0.85;
+        const healTick = b.type === 'rajadhani' || b.type === 'castle' ? 1.5 : 0.85;
         for (const gid of b.garrisonedUnitIds) {
           const gu = this.units.get(gid);
           if (gu && gu.hp > 0 && gu.hp < gu.maxHp) {
@@ -1567,8 +1591,10 @@ export class GameSimulation {
           const target = this.findNearestEnemyUnit(player.id, cx, cy, def.attackRange);
           if (target) {
             b.attackCooldown = def.attackSpeed;
-            const extraVolley = Math.min(6, Math.ceil((b.garrisonedCount ?? 0) * 0.65));
-            const totalArrows = 1 + extraVolley;
+            const baseArrows = def.isCastle ? 2 : 1;
+            const maxExtra = def.isCastle ? 8 : 6;
+            const extraVolley = Math.min(maxExtra, Math.ceil((b.garrisonedCount ?? 0) * 0.65));
+            const totalArrows = baseArrows + extraVolley;
             for (let a = 0; a < totalArrows; a++) {
               const jitterX = a === 0 ? 0 : ((a % 3) - 1) * 0.28;
               const jitterY = a === 0 ? 0 : (Math.floor(a / 3) - 0.5) * 0.24;
@@ -3044,14 +3070,46 @@ export class GameSimulation {
         b.built = true;
         b.hp = b.maxHp;
         player.stats.buildingsBuilt++;
-        this.pushEvent({
-          playerId: player.id,
-          kind: 'building_complete',
-          sfx: 'build',
-          message: `${def.name} completed.`,
-          x: cx,
-          y: cy,
-        });
+        if (def.isWonder) {
+          const totalSec = this.pace === 'blitz' ? 120 : 200;
+          if (!this.wonderCountdown) {
+            this.wonderCountdown = {
+              playerId: player.id,
+              playerName: player.name,
+              team: player.team,
+              buildingId: b.id,
+              civ: player.civ,
+              wonderName: civ.wonderName,
+              secondsLeft: totalSec,
+              totalSeconds: totalSec,
+            };
+          }
+          this.pushEvent({
+            kind: 'era_advance',
+            sfx: 'bell',
+            message: `${player.name} completed the ${civ.wonderName}! Wonder Victory in ${totalSec}s!`,
+            x: cx,
+            y: cy,
+          });
+          this.addEffect({
+            kind: 'era_up',
+            x: cx,
+            y: cy,
+            radius: 4.5,
+            duration: 2.2,
+            color: '#ffe066',
+            label: `🏛 ${civ.wonderName} Stands!`,
+          });
+        } else {
+          this.pushEvent({
+            playerId: player.id,
+            kind: 'building_complete',
+            sfx: 'build',
+            message: `${def.name} completed.`,
+            x: cx,
+            y: cy,
+          });
+        }
         // Modern QoL: Smart villagers auto-gather & spread evenly after completing farm, granary, baoli, or resource camp!
         const allBuilders = Array.from(this.units.values()).filter(
           (ally) =>
@@ -4668,6 +4726,58 @@ export class GameSimulation {
     return best;
   }
 
+  private updateWonderCountdown(): void {
+    if (this.winnerTeam !== null) return;
+    if (this.wonderCountdown) {
+      const wb = this.buildings.get(this.wonderCountdown.buildingId);
+      const owner = this.players.get(this.wonderCountdown.playerId);
+      if (!wb || wb.hp <= 0 || !wb.built || !owner || owner.defeated) {
+        const fallenName = this.wonderCountdown.wonderName;
+        this.wonderCountdown = null;
+        this.pushEvent({
+          kind: 'under_attack',
+          sfx: 'nagara',
+          message: `The ${fallenName} has fallen! Wonder countdown cancelled.`,
+        });
+      } else {
+        this.wonderCountdown.secondsLeft = Math.max(0, this.wonderCountdown.secondsLeft - SIM_DT);
+        if (this.wonderCountdown.secondsLeft <= 0) {
+          this.winnerTeam = this.wonderCountdown.team;
+          this.victoryReason = `${this.wonderCountdown.playerName} achieved Wonder Victory with the ${this.wonderCountdown.wonderName}!`;
+          this.recordTimelineSample();
+          this.pushEvent({
+            kind: 'victory',
+            sfx: 'bell',
+            message: this.victoryReason,
+          });
+          return;
+        }
+      }
+    }
+    // If no active countdown, check if any built Wonder is standing (e.g., if a second Wonder stood when the first fell)
+    if (!this.wonderCountdown) {
+      for (const b of this.buildings.values()) {
+        if (b.hp > 0 && b.built && BUILDINGS[b.type].isWonder) {
+          const owner = this.players.get(b.ownerId);
+          if (!owner || owner.defeated) continue;
+          const totalSec = this.pace === 'blitz' ? 120 : 200;
+          const civ = CIVILIZATIONS[owner.civ];
+          this.wonderCountdown = {
+            playerId: owner.id,
+            playerName: owner.name,
+            team: owner.team,
+            buildingId: b.id,
+            civ: owner.civ,
+            wonderName: civ.wonderName,
+            secondsLeft: totalSec,
+            totalSeconds: totalSec,
+          };
+          break;
+        }
+      }
+    }
+  }
+
   private checkVictoryConditions(): void {
     for (const p of this.players.values()) {
       if (p.defeated) continue;
@@ -4816,6 +4926,7 @@ export class GameSimulation {
       scenarioObjective: this.scenarioObjective,
       winnerTeam: this.winnerTeam,
       victoryReason: this.victoryReason,
+      wonderCountdown: this.wonderCountdown ? { ...this.wonderCountdown } : null,
       players: Array.from(this.players.values()),
       units: unitsOut,
       buildings: buildingsOut,

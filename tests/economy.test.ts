@@ -563,4 +563,117 @@ describe('Economy, Baoli/Eri Aura, Auto-Reseed & Civilization Mechanics', () => 
     // Lancer cleanly reached the far side of the pasture past the sheep
     expect(lancer.x).toBeGreaterThan(cx + 2.5);
   });
+
+  it('applies Kakatiya Empire Cheruvu tank, Motupalli Port dock discount, and Warangal granite fortification bonuses', () => {
+    const sim = makeSim('kakatiya', 'chola');
+    const kak = sim.players.get(1)!;
+    const chola = sim.players.get(2)!;
+
+    // Motupalli Port Charter: Bandar Dock costs 25% less for Kakatiya!
+    const kakDock = sim.getBuildingCost(kak, 'bandar');
+    const cholaDock = sim.getBuildingCost(chola, 'bandar');
+    expect(kakDock.wood).toBeLessThan(cholaDock.wood);
+    expect(kakDock.wood).toBe(Math.round(135 * 0.75));
+
+    // Chain-of-Tanks (Cheruvu): Baoli costs 20% less than standard!
+    const kakBaoli = sim.getBuildingCost(kak, 'baoli');
+    expect(kakBaoli.wood).toBe(Math.round(65 * 0.8));
+    expect(kakBaoli.stone).toBe(Math.round(45 * 0.8));
+
+    // Warangal Granite Masonry: Castle has +25% HP compared to Chola!
+    const kakCastle = sim.createBuilding(1, 'castle', 12, 12, true);
+    const cholaCastle = sim.createBuilding(2, 'castle', 40, 40, true);
+    expect(kakCastle.maxHp).toBeGreaterThan(cholaCastle.maxHp);
+    expect(kakCastle.maxHp).toBe(Math.round(3600 * 1.25));
+  });
+
+  it('supports Castles (garrison 20, multi-arrow defense, Unique Unit training) for all 7 civilizations', () => {
+    const allCivs = ['chola', 'rajput', 'sultanate', 'vijayanagara', 'mughal', 'maratha', 'kakatiya'] as const;
+    for (const civ of allCivs) {
+      const sim = makeSim(civ, 'chola');
+      const p1 = sim.players.get(1)!;
+      p1.era = 3;
+      p1.resources = { food: 1000, wood: 1000, gold: 1000, stone: 1000 };
+      const tc = Array.from(sim.buildings.values()).find((b) => b.ownerId === 1 && b.type === 'rajadhani')!;
+      const castle = sim.createBuilding(1, 'castle', Math.min(sim.map.width - 6, tc.tileX + 5), tc.tileY, true);
+      sim.step();
+
+      // Castle provides +20 pop cap and trains each civ's own Unique Unit!
+      const expectedUU: Record<typeof civ, string> = {
+        chola: 'velaikkarar',
+        rajput: 'marwari_lancer',
+        sultanate: 'iqta_horseman',
+        vijayanagara: 'nayaka_elephant',
+        mughal: 'zamburak',
+        maratha: 'mavala',
+        kakatiya: 'lenka',
+      };
+      sim.applyCommand(1, {
+        type: 'train',
+        buildingId: castle.id,
+        unitType: expectedUU[civ] as never,
+      });
+      expect(castle.queue.length).toBe(1);
+      expect(castle.queue[0].id).toBe(expectedUU[civ]);
+    }
+  });
+
+  it('supports Mahavastu Wonder construction, live countdown, cancellation on destruction, and Wonder Victory', () => {
+    const sim = new GameSimulation({
+      mode: 'skirmish',
+      mapPreset: 'indo_gangetic',
+      mapSize: 'small',
+      pace: 'blitz',
+      seed: 7777,
+      allowAiTakeover: false,
+      players: [
+        { id: 1, name: 'Kakatiya', civ: 'kakatiya', team: 1, color: '#a82632', isAI: false },
+        { id: 2, name: 'Mughal', civ: 'mughal', team: 2, color: '#266d3c', isAI: false },
+      ],
+    });
+    const p1 = sim.players.get(1)!;
+    p1.era = 4;
+    p1.resources = { food: 2000, wood: 3000, gold: 3000, stone: 3000 };
+
+    // Build a Wonder at a clean flat spot
+    const wx = 18;
+    const wy = 18;
+    for (let y = wy - 1; y <= wy + 4; y++) {
+      for (let x = wx - 1; x <= wx + 4; x++) {
+        sim.map.tiles[y * sim.map.width + x].terrain = 'grass';
+        sim.map.tiles[y * sim.map.width + x].passable = true;
+        sim.map.tiles[y * sim.map.width + x].buildable = true;
+      }
+    }
+    for (const [id, r] of Array.from(sim.resources.entries())) {
+      if (Math.hypot(r.x - (wx + 2), r.y - (wy + 2)) < 5) sim.resources.delete(id);
+    }
+    sim.nav.rebuild(Array.from(sim.buildings.values()), new Map([[1, 1], [2, 2]]), sim.resources.values());
+
+    const wonder = sim.createBuilding(1, 'wonder', wx, wy, true);
+    sim.step();
+
+    // Blitz Wonder Victory countdown starts at 120s and appears in snapshot!
+    const snap1 = sim.getSnapshot(1);
+    expect(snap1.wonderCountdown).not.toBeNull();
+    expect(snap1.wonderCountdown!.wonderName).toContain('Ramappa');
+    expect(snap1.wonderCountdown!.totalSeconds).toBe(120);
+
+    // Deleting the Wonder cancels the countdown cleanly!
+    sim.applyCommand(1, { type: 'delete_entity', entityId: wonder.id, isBuilding: true });
+    sim.step();
+    expect(sim.getSnapshot(1).wonderCountdown).toBeNull();
+    expect(sim.winnerTeam).toBeNull();
+
+    // Rebuilding and defending the Wonder until countdown reaches 0 grants Wonder Victory!
+    sim.createBuilding(1, 'wonder', wx, wy, true);
+    sim.step();
+    expect(sim.wonderCountdown).not.toBeNull();
+    sim.wonderCountdown!.secondsLeft = 0.2;
+    for (let i = 0; i < 10; i++) sim.step();
+
+    expect(sim.winnerTeam).toBe(1);
+    expect(sim.victoryReason).toContain('Wonder Victory');
+    expect(sim.victoryReason).toContain('Ramappa');
+  });
 });

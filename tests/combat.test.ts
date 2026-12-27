@@ -262,4 +262,36 @@ describe('Chaturanga Combat Counters, Unique Units & Tactical Abilities', () => 
     // Must stay way under 15ms/tick even during an intense 80-unit battle!
     expect(avgMs).toBeLessThan(15);
   });
+
+  it('validates Kakatiya Lenka unique unit combat effectiveness vs heavy cavalry & Castle multi-arrow defense', () => {
+    const sim = createDuelSim('kakatiya', 'rajput');
+    const lenkas = [
+      sim.createUnit(1, 'lenka', 26, 30),
+      sim.createUnit(1, 'lenka', 26, 31.2),
+      sim.createUnit(1, 'lenka', 26, 32.4),
+    ];
+    const lancers = [
+      sim.createUnit(2, 'lancer', 30, 30.5),
+      sim.createUnit(2, 'lancer', 30, 31.8),
+    ];
+    sim.applyCommand(1, { type: 'move', unitIds: lenkas.map((u) => u.id), x: 30, y: 31, attackMove: true });
+    sim.applyCommand(2, { type: 'move', unitIds: lancers.map((u) => u.id), x: 26, y: 31, attackMove: true });
+    for (let t = 0; t < 180; t++) sim.step();
+
+    // 3 Kakatiya Lenkas with bonus vs cavalry decisively defeat 2 Armored Lancers!
+    expect(lancers.every((l) => l.hp <= 0)).toBe(true);
+    expect(lenkas.some((l) => l.hp > 0)).toBe(true);
+
+    // Castle fires base 2-arrow volley + bonus arrows from garrisoned troops!
+    const castle = sim.createBuilding(1, 'castle', 14, 14, true);
+    const enemy = sim.createUnit(2, 'khandayat', 19, 15.5);
+    let maxProjectiles = 0;
+    for (let t = 0; t < 35; t++) {
+      sim.step();
+      maxProjectiles = Math.max(maxProjectiles, sim.projectiles.filter((p) => p.ownerId === 1).length);
+    }
+    expect(castle.hp).toBeGreaterThan(4000); // +25% Kakatiya granite fort HP!
+    expect(maxProjectiles).toBeGreaterThanOrEqual(2);
+    expect(enemy.hp).toBeLessThan(enemy.maxHp);
+  });
 });

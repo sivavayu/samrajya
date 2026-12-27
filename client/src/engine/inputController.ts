@@ -12,6 +12,7 @@ import {
 } from '@samrajya/shared';
 import { clampCamera, screenToWorld, worldToScreen, type CameraState } from './iso';
 import { soundEngine } from '../audio/soundEngine';
+import { voiceEngine, type VoiceAction } from '../audio/voiceEngine';
 import type { OrderIndicatorKind } from './vfxSystem';
 
 export type RtsCursorKind =
@@ -43,6 +44,7 @@ export interface InputCallbacks {
   onGridHotkey?: (key: string) => boolean;
   onToggleTechTree?: () => void;
   onToggleCodex?: () => void;
+  onRequestDeleteBuilding?: (building: BuildingState) => void;
   projectToScreen?: (wx: number, wy: number, elev: number, cam: CameraState) => { x: number; y: number };
   unprojectToWorld?: (sx: number, sy: number, cam: CameraState) => { x: number; y: number };
 }
@@ -71,7 +73,7 @@ export class RTSInputController {
   hoveredBuildingId: number | null = null;
   hoveredResourceId: number | null = null;
   mouseScreen: { x: number; y: number } | null = null;
-  edgePanEnabled = false;
+  edgePanEnabled = true; // Smooth browser edge-of-screen auto-panning (AoE II style!)
   wasdPanEnabled = false; // Default false so full AoE II:DE Grid hotkeys (W/A/S/D) never hijack camera!
 
   private keysDown = new Set<string>();
@@ -84,6 +86,9 @@ export class RTSInputController {
 
   private isLeftDragging = false;
   private isMiddleDragging = false;
+  private pointerInsideWindow = false;
+  private pointerOverBlockingUi = false;
+  private pointerOverHudControl = false;
   private wallDragStart: { tileX: number; tileY: number } | null = null;
   private dragStart = { x: 0, y: 0 };
   private lastMouse = { x: 0, y: 0 };
@@ -309,12 +314,20 @@ export class RTSInputController {
     if (this.keysDown.has('arrowleft') || (this.wasdPanEnabled && this.keysDown.has('a'))) dxScreen -= 1;
     if (this.keysDown.has('arrowright') || (this.wasdPanEnabled && this.keysDown.has('d'))) dxScreen += 1;
 
-    if (this.edgePanEnabled && this.mousePos.x >= 0) {
-      const margin = 16;
-      if (this.mousePos.x < margin) dxScreen -= 1;
-      if (this.mousePos.x > this.cam.viewWidth - margin) dxScreen += 1;
-      if (this.mousePos.y < margin) dyScreen -= 1;
-      if (this.mousePos.y > this.cam.viewHeight - margin) dyScreen += 1;
+    if (this.edgePanEnabled && this.pointerInsideWindow && !this.pointerOverBlockingUi && !this.isLeftDragging && !this.isMiddleDragging && this.mousePos.x >= 0) {
+      // Smooth progressive browser edge-panning: 11px outer border works everywhere; 30px soft ramp pauses over HUD buttons!
+      const margin = this.pointerOverHudControl ? 11 : 30;
+      const ramp = (distFromEdge: number) => {
+        if (distFromEdge >= margin) return 0;
+        const t = Math.max(0, Math.min(1, (margin - distFromEdge) / margin));
+        return 0.35 + 0.65 * t * t;
+      };
+      const leftF = ramp(this.mousePos.x);
+      const rightF = ramp(this.cam.viewWidth - this.mousePos.x);
+      const topF = ramp(this.mousePos.y);
+      const botF = ramp(this.cam.viewHeight - this.mousePos.y);
+      dxScreen += rightF - leftF;
+      dyScreen += botF - topF;
     }
 
     if (dxScreen !== 0 || dyScreen !== 0) {
@@ -557,6 +570,7 @@ export class RTSInputController {
           const bSize = BUILDINGS[this.buildMode].size;
           this.callbacks.onOrderIndicator?.('build', tileX + bSize * 0.5, tileY + bSize * 0.5);
           soundEngine.play('build');
+          this.speakForUnitIds(builders, 'build');
           if (!e.shiftKey) {
             this.buildMode = null;
             this.emitSelection();
@@ -568,7 +582,7 @@ export class RTSInputController {
         return;
       }
 
-      // Garrison-mode click (Hotkey T + Click friendly Rajadhani / Burj!)
+      // Garrison-mode click (Hotkey T + Click friendly Rajadhani / Castle / Burj!)
       if (this.garrisonMode && this.selectedUnitIds.size > 0) {
         const hb = this.pickBuildingAt(sx, sy);
         if (hb && this.canAnySelectedUnitGarrisonIn(hb)) {
@@ -579,11 +593,12 @@ export class RTSInputController {
           });
           this.callbacks.onOrderIndicator?.('rally', hb.tileX + hb.size * 0.5, hb.tileY + hb.size * 0.5, hb.id);
           soundEngine.play('click');
+          this.speakForUnitIds(Array.from(this.selectedUnitIds), 'garrison');
           this.garrisonMode = false;
           this.emitSelection();
         } else {
           soundEngine.play('denied');
-          this.callbacks.onToast?.('Click a friendly Rajadhani Citadel or Burj Watchtower with open capacity.');
+          this.callbacks.onToast?.('Click a friendly Rajadhani, Castle, or Burj Watchtower with open capacity.');
         }
         return;
       }
@@ -601,6 +616,7 @@ export class RTSInputController {
         this.patrolMode = false;
         this.emitSelection();
         soundEngine.play('move');
+        this.speakForUnitIds(Array.from(this.selectedUnitIds), 'patrol');
         return;
       }
 
@@ -618,6 +634,7 @@ export class RTSInputController {
         this.attackMoveMode = false;
         this.emitSelection();
         soundEngine.play('click');
+        this.speakForUnitIds(Array.from(this.selectedUnitIds), 'attack');
         return;
       }
 
@@ -631,6 +648,12 @@ export class RTSInputController {
     const rect = this.canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+    this.pointerInsideWindow = true;
+    const el = e.target as HTMLElement | null;
+    this.pointerOverBlockingUi = Boolean(el?.closest?.('.modal-backdrop, .confirm-modal'));
+    this.pointerOverHudControl = Boolean(
+      el?.closest?.('.hud-btn, .cmd-btn, .build-btn, .mini-btn, .minimap-panel, .bottom-hud, .top-hud'),
+    );
     this.mousePos = { x: sx, y: sy };
     this.mouseScreen = { x: sx, y: sy };
     this.hoverWorld = this.toWorld(sx, sy);
@@ -684,6 +707,7 @@ export class RTSInputController {
         });
         this.callbacks.onOrderIndicator?.('build', validTiles[0].tileX + 0.5, validTiles[0].tileY + 0.5);
         soundEngine.play('build');
+        this.speakForUnitIds(builders, 'build');
         if (!e.shiftKey) {
           this.buildMode = null;
           this.emitSelection();
@@ -771,6 +795,7 @@ export class RTSInputController {
         });
         this.callbacks.onOrderIndicator?.('gather', hitUnit.x, hitUnit.y, hitUnit.id);
         soundEngine.play('gather');
+        this.speakForUnitIds(unitIds, 'hunt');
         return;
       }
       if (hitDef.isHerdable && hitUnit.ownerId === 0) {
@@ -783,6 +808,7 @@ export class RTSInputController {
         });
         this.callbacks.onOrderIndicator?.('move', hitUnit.x, hitUnit.y, hitUnit.id);
         soundEngine.play('sheep');
+        this.speakForUnitIds(unitIds, 'move');
         return;
       }
       if (hitUnit.ownerId > 0 && !isAlly(hitUnit.ownerId)) {
@@ -793,7 +819,9 @@ export class RTSInputController {
           isBuilding: false,
         });
         this.callbacks.onOrderIndicator?.('attack_target', hitUnit.x, hitUnit.y, hitUnit.id);
-        soundEngine.play(ownedUnits.every((u) => UNITS[u.type].canHeal) ? 'bell' : 'sword');
+        const allMonks = ownedUnits.every((u) => UNITS[u.type].canHeal);
+        soundEngine.play(allMonks ? 'bell' : 'sword');
+        this.speakForUnitIds(unitIds, allMonks ? 'convert' : 'attack');
         return;
       } else if (hitUnit.ownerId > 0 && ownedUnits.some((u) => UNITS[u.type].canHeal)) {
         this.callbacks.onCommand({
@@ -804,6 +832,7 @@ export class RTSInputController {
         });
         this.callbacks.onOrderIndicator?.('move', hitUnit.x, hitUnit.y, hitUnit.id);
         soundEngine.play('click');
+        this.speakForUnitIds(unitIds, 'heal');
         return;
       }
     }
@@ -822,6 +851,7 @@ export class RTSInputController {
         });
         this.callbacks.onOrderIndicator?.('attack_target', bcx, bcy, hitBuilding.id);
         soundEngine.play('sword');
+        this.speakForUnitIds(unitIds, 'attack');
         return;
       }
       if (ownedUnits.every((u) => UNITS[u.type].isHerdable)) {
@@ -836,12 +866,14 @@ export class RTSInputController {
         this.callbacks.onCommand({ type: 'gather', unitIds, farmBuildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('gather', bcx, bcy, hitBuilding.id);
         soundEngine.play('gather');
+        this.speakForUnitIds(unitIds, 'farm');
         return;
       }
       if ((!hitBuilding.built || hitBuilding.hp < hitBuilding.maxHp) && ownedUnits.some((u) => UNITS[u.type].canBuild)) {
         this.callbacks.onCommand({ type: 'repair', unitIds, buildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('build', bcx, bcy, hitBuilding.id);
         soundEngine.play('build');
+        this.speakForUnitIds(unitIds, hitBuilding.built ? 'repair' : 'build');
         return;
       }
       if (
@@ -853,12 +885,14 @@ export class RTSInputController {
         this.callbacks.onCommand({ type: 'trade_route', unitIds, targetBuildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('gather', bcx, bcy, hitBuilding.id);
         soundEngine.play('coin');
+        this.speakForUnitIds(unitIds, 'move');
         return;
       }
       if (this.canAnySelectedUnitGarrisonIn(hitBuilding)) {
         this.callbacks.onCommand({ type: 'garrison', unitIds, buildingId: hitBuilding.id });
         this.callbacks.onOrderIndicator?.('rally', bcx, bcy, hitBuilding.id);
         soundEngine.play('click');
+        this.speakForUnitIds(unitIds, 'garrison');
         return;
       }
     }
@@ -870,11 +904,23 @@ export class RTSInputController {
         this.callbacks.onCommand({ type: 'pickup_relic', unitIds, relicId: hitRes.id });
         this.callbacks.onOrderIndicator?.('gather', hitRes.x, hitRes.y, hitRes.id);
         soundEngine.play('bell');
+        this.speakForUnitIds(unitIds, 'relic');
         return;
       }
       this.callbacks.onCommand({ type: 'gather', unitIds, resourceId: hitRes.id });
       this.callbacks.onOrderIndicator?.('gather', hitRes.x, hitRes.y, hitRes.id);
       soundEngine.play('gather');
+      const vAction: VoiceAction =
+        hitRes.kind === 'teak_forest'
+          ? 'chop'
+          : hitRes.kind === 'gold_mine' || hitRes.kind === 'stone_quarry'
+            ? 'mine'
+            : hitRes.kind === 'fish_shoal' || hitRes.kind === 'shore_fish'
+              ? 'fish'
+              : hitRes.kind === 'carcass'
+                ? 'hunt'
+                : 'farm';
+      this.speakForUnitIds(unitIds, vAction);
       return;
     }
 
@@ -888,6 +934,7 @@ export class RTSInputController {
     });
     this.callbacks.onOrderIndicator?.('move', world.x, world.y);
     soundEngine.play('move');
+    this.speakForUnitIds(unitIds, 'move');
   };
 
   private onWheel = (e: WheelEvent) => {
@@ -943,9 +990,21 @@ export class RTSInputController {
       return;
     }
 
-    // Delete selected entity
+    // Delete selected entity (protect Rajadhani Citadel & Mahavastu Wonder with confirmation!)
     if (k === 'delete' || k === 'backspace') {
-      if (this.selectedBuildingId !== null) {
+      if (this.selectedBuildingId !== null && this.snapshot) {
+        const sb = this.snapshot.buildings.find(
+          (b) => b.id === this.selectedBuildingId && b.ownerId === this.playerId,
+        );
+        if (sb && (sb.type === 'rajadhani' || sb.type === 'wonder')) {
+          soundEngine.play('denied');
+          if (this.callbacks.onRequestDeleteBuilding) {
+            this.callbacks.onRequestDeleteBuilding(sb);
+          } else {
+            this.callbacks.onToast?.('Rajadhani Citadel cannot be deleted without confirmation.');
+          }
+          return;
+        }
         this.callbacks.onCommand({
           type: 'delete_entity',
           entityId: this.selectedBuildingId,
@@ -1031,11 +1090,13 @@ export class RTSInputController {
         return;
       }
       if (k === 'f' || k === 'g') {
+        const ids = Array.from(this.selectedUnitIds);
         this.callbacks.onCommand({
           type: 'stop',
-          unitIds: Array.from(this.selectedUnitIds),
+          unitIds: ids,
           hold: true,
         });
+        this.speakForUnitIds(ids, 'hold');
         return;
       }
       if (k === 's' && !this.wasdPanEnabled) {
@@ -1079,7 +1140,10 @@ export class RTSInputController {
 
     if (!additive) this.selectedUnitIds.clear();
     for (const u of chosen) this.selectedUnitIds.add(u.id);
-    if (chosen.length > 0) this.selectedBuildingId = null;
+    if (chosen.length > 0) {
+      this.selectedBuildingId = null;
+      this.speakForUnitIds(chosen.map((u) => u.id), 'select');
+    }
     this.emitSelection();
   }
 
@@ -1097,6 +1161,7 @@ export class RTSInputController {
         });
         this.selectUnits(sameType.map((u) => u.id));
         soundEngine.play('click');
+        this.speakForUnitIds([unit.id], 'select');
         return;
       }
       this.lastClickUnit = { id: unit.id, time: now };
@@ -1117,6 +1182,7 @@ export class RTSInputController {
             ? 'horse'
             : 'select_unit',
       );
+      this.speakForUnitIds([unit.id], 'select');
       return;
     }
 
@@ -1215,6 +1281,33 @@ export class RTSInputController {
     return this.map.tiles[ty * this.map.width + tx]?.elevation ?? 1;
   }
 
+  private speakForUnitIds(unitIds: number[], action: VoiceAction): void {
+    if (!this.snapshot || unitIds.length === 0) return;
+    const owner = this.snapshot.players.find((p) => p.id === this.playerId);
+    const idSet = new Set(unitIds);
+    // Pick lead speaker: prefer hero / military unit when commanding mixed armies, or first matching unit
+    let lead: UnitState | null = null;
+    for (const u of this.snapshot.units) {
+      if (u.ownerId !== this.playerId || !idSet.has(u.id)) continue;
+      if (!lead || u.isHero || (!UNITS[u.type].canGather && UNITS[lead.type].canGather)) {
+        lead = u;
+        if (u.isHero) break;
+      }
+    }
+    if (lead) {
+      voiceEngine.speak(lead.type, action, owner?.civ);
+    }
+  }
+
+  private onMouseLeaveDoc = () => {
+    this.pointerInsideWindow = false;
+  };
+
+  private onWindowBlur = () => {
+    this.pointerInsideWindow = false;
+    this.keysDown.clear();
+  };
+
   private bindEvents(): void {
     this.canvas.addEventListener('mousedown', this.onMouseDown);
     window.addEventListener('mousemove', this.onMouseMove);
@@ -1223,6 +1316,8 @@ export class RTSInputController {
     this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    document.addEventListener('mouseleave', this.onMouseLeaveDoc);
+    window.addEventListener('blur', this.onWindowBlur);
   }
 
   dispose(): void {
@@ -1233,5 +1328,7 @@ export class RTSInputController {
     this.canvas.removeEventListener('wheel', this.onWheel);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    document.removeEventListener('mouseleave', this.onMouseLeaveDoc);
+    window.removeEventListener('blur', this.onWindowBlur);
   }
 }

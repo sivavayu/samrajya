@@ -1379,17 +1379,17 @@ export class Units3DManager {
       add(upperTorso, this.meshes.jamaSkirt, linenMat, 0, 0.06, 0);
       add(upperTorso, this.meshes.torsoArmored, teamMat, 0, 0, 0);
       add(upperTorso, this.meshes.waistSash, leatherMat, 0, 0, 0);
-      if (upgradeTier >= 1 || u.type === 'velaikkarar') {
+      if (upgradeTier >= 1 || u.type === 'velaikkarar' || u.type === 'lenka') {
         add(upperTorso, this.meshes.chestPlate, steelMat, 0, 0, 0);
       }
-      if (upgradeTier === 2 || u.type === 'velaikkarar') {
+      if (upgradeTier === 2 || u.type === 'velaikkarar' || u.type === 'lenka') {
         add(upperTorso, this.meshes.pauldron, goldMat, -0.188, 0.34, 0);
         add(upperTorso, this.meshes.pauldron, goldMat, 0.188, 0.34, 0);
       } else if (upgradeTier === 1) {
         add(upperTorso, this.meshes.pauldron, steelMat, -0.185, 0.34, 0);
         add(upperTorso, this.meshes.pauldron, steelMat, 0.185, 0.34, 0);
       }
-      if (u.type === 'velaikkarar' || u.type === 'mavala' || u.type === 'healer') {
+      if (u.type === 'velaikkarar' || u.type === 'mavala' || u.type === 'lenka' || u.type === 'healer') {
         rig.cape = add(upperTorso, this.meshes.capeFlow, teamDoubleMat, 0, 0.16, -0.12);
       }
     }

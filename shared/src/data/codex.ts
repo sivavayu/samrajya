@@ -101,6 +101,22 @@ export const CODEX_ENTRIES: CodexEntry[] = [
     ],
     tags: ['maratha', 'shivaji', 'ganimi kava', 'chauth', 'mavala', 'bargir', 'sahyadri', 'pratapgad'],
   },
+  {
+    id: 'civ_kakatiya',
+    category: 'empires',
+    title: 'Kakatiya Empire',
+    subtitle: 'Telugu Dynasty of Orugallu (Warangal) & the Eastern Deccan',
+    eraOrDate: 'c. 1083–1323 CE',
+    summary:
+      'Rising from the granite heartland of Telangana to unite the Telugu-speaking Deccan, the Kakatiyas flourished under Ganapati Deva, Queen Rudrama Devi (admired by Marco Polo), and Prataparudra II.',
+    details: [
+      'Chain-of-Tanks (Cheruvu): Engineered thousands of interconnected granite-bund reservoirs such as Ramappa, Pakhal, and Laknavaram to turn semi-arid Deccan plateaus into flourishing rice valleys.',
+      'Motupalli Maritime Charter & Nayankara: Ganapati Deva’s celebrated Abhaya Shasana pillar inscription guaranteed fair duties and safety to foreign ships at Motupalli port, while Queen Rudrama Devi refined the Nayankara fortress-command system.',
+      'Kakatiya Lenkas & Warangal Fort: Protected concentric granite-and-earth bastions framed by four towering Kakatiya Kala Thoranam archways; sworn Lenka warriors vowed loyalty unto death.',
+      'Architecture & Wonder: Star-plan black basalt Trikuta shrines like the Thousand Pillar Temple and UNESCO World Heritage Ramappa Temple built with earthquake-proof sandbox foundations and floating bricks.',
+    ],
+    tags: ['kakatiya', 'telugu', 'warangal', 'orugallu', 'rudrama devi', 'ramappa', 'thoranam', 'lenka', 'cheruvu', 'motupalli'],
+  },
 
   // === DOCTRINE & TECHNOLOGY ===
   {
@@ -201,9 +217,29 @@ export const CODEX_ENTRIES: CodexEntry[] = [
       'From the concentric hill walls of Chittorgarh and Daulatabad to the river citadels of Agra and Raigad, Indian forts combined steep terrain, bent-axis elephant-spike gates, and elevated Burj watchtowers.',
     details: [
       'Rajadhani: Your administrative citadel—trains Kisan villagers, stores all resources, advances Eras, and fires defensive arrows.',
-      'Durga Walls, Gates & Burj Towers: Anchor choke points on the Sahyadri Ghats and Deccan Plateau; especially resilient under Rajput and Maratha command.',
+      'Qila Castle (Era 3): Massive civilization-specific stone stronghold sheltering 20 troops, unleashing multi-arrow volleys, and training each empire’s Unique Unit and siege engines.',
+      'Durga Walls, Gates & Burj Towers: Anchor choke points on the Sahyadri Ghats and Deccan Plateau; especially resilient under Rajput, Kakatiya, and Maratha command.',
     ],
-    tags: ['rajadhani', 'durga', 'burj', 'wall', 'gate', 'fort'],
+    tags: ['rajadhani', 'durga', 'burj', 'wall', 'gate', 'fort', 'castle', 'qila'],
+  },
+  {
+    id: 'bld_wonders',
+    category: 'buildings',
+    title: 'Mahavastu Wonders & Regional Sacred Architecture',
+    subtitle: 'Seven Iconic Monuments of Medieval India',
+    eraOrDate: '1010–1674 CE',
+    summary:
+      'Every empire builds a historically distinct regional Temple Monastery (Mandir / Madrasa) and can raise a grand Era 4 Mahavastu Wonder to claim Wonder Victory if defended until the countdown concludes.',
+    details: [
+      'Chola: Brihadeeswarar Grand Temple (Thanjavur, 1010 CE) — soaring granite Dravidian Vimana.',
+      'Rajput: Vijaya Stambha (Chittorgarh, 1448 CE) — nine-story sandstone Tower of Victory.',
+      'Delhi Sultanate: Qutb Minar (Delhi, 1199 CE) — fluted red sandstone victory minaret.',
+      'Vijayanagara: Vittala Stone Chariot & Grand Gopuram (Hampi, 1513 CE) — iconic carved granite chariot.',
+      'Mughal: Taj Mahal (Agra, 1648 CE) — Makrana white marble mausoleum and Charbagh garden.',
+      'Maratha: Raigad Coronation Nagarkhana (Sahyadris, 1674 CE) — sovereign mountain fort gateway & throne canopy.',
+      'Kakatiya: Ramappa Temple & Kakatiya Kala Thoranam (Warangal, 1213 CE) — star-plan black granite & floating-brick UNESCO masterpiece.',
+    ],
+    tags: ['wonder', 'taj mahal', 'brihadeeswarar', 'ramappa', 'qutb minar', 'vijaya stambha', 'vittala', 'raigad', 'temple', 'mandir'],
   },
   {
     id: 'bld_mandir_bazaar',

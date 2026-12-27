@@ -50,7 +50,7 @@ export const TechTreeModal: React.FC<TechTreeModalProps> = ({
           <div>
             <h2>Civilization Technology Tree</h2>
             <p className="muted small">
-              Inspect every Era I–IV building, Chaturanga &amp; gunpowder unit, ★ Unique Unit, and technology for all 6 Medieval Indian empires. (Hotkey: F5)
+              Inspect every Era I–IV building, Chaturanga &amp; gunpowder unit, ★ Unique Unit, Castle, Regional Temple, Wonder, and technology for all 7 Medieval Indian empires. (Hotkey: F5)
             </p>
           </div>
           <button className="btn-ghost" onClick={onClose}>
@@ -84,6 +84,11 @@ export const TechTreeModal: React.FC<TechTreeModalProps> = ({
               <div className="gold-text small">{civ.motto}</div>
             </div>
             <span className="pill">Unique Unit: ★ {UNIT_LIST.find((u) => u.id === civ.uniqueUnit)?.name}</span>
+          </div>
+          <div className="techtree-bonuses" style={{ marginBottom: 4 }}>
+            <span className="techtree-bonus-chip">🏰 Castle: {civ.castleName}</span>
+            <span className="techtree-bonus-chip">🛕 Temple: {civ.templeName}</span>
+            <span className="techtree-bonus-chip">🏛 Wonder: {civ.wonderName}</span>
           </div>
           <div className="techtree-bonuses">
             {civ.highlights.map((h, i) => (
@@ -130,21 +135,29 @@ export const TechTreeModal: React.FC<TechTreeModalProps> = ({
                   <div className="techtree-items">
                     {buildingsInEra.map((b) => {
                       const isBuilt = isViewingOwnCiv && builtTypes?.has(b.id);
+                      const customName =
+                        b.id === 'castle'
+                          ? civ.castleName
+                          : b.id === 'mandir'
+                            ? civ.templeName
+                            : b.id === 'wonder'
+                              ? civ.wonderName
+                              : b.name;
                       return (
                         <div
                           key={b.id}
-                          className={`techtree-node building ${isBuilt ? 'done' : ''}`}
+                          className={`techtree-node building ${isBuilt ? 'done' : ''} ${b.isWonder || b.isCastle ? 'unique' : ''}`}
                           title={b.description}
                         >
                           <div className="techtree-node-top">
                             <span className="techtree-node-name">
                               <BuildingEmblem type={b.id} size={15} />
-                              <strong>{b.name}</strong>
+                              <strong>{customName}</strong>
                             </span>
                             <span className="techtree-cost">{fmtCost(b.cost)}</span>
                           </div>
                           <div className="tiny muted">
-                            {b.subtitle} · {b.hp} HP
+                            {b.id === 'wonder' ? civ.wonderSubtitle : b.subtitle} · {b.hp} HP
                             {b.garrisonCapacity ? ` · Garrison ${b.garrisonCapacity}` : ''}
                             {isBuilt ? ' · ✓ Built' : ''}
                           </div>

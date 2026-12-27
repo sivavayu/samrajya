@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   BUILDINGS,
+  CIVILIZATIONS,
   UNITS,
   type BuildingState,
   type FogSnapshot,
@@ -477,7 +478,15 @@ export class Renderer3D {
       }
 
       if (selected || hovered || !b.built || b.hp < b.maxHp) {
-        const topY = baseH + (b.type === 'rajadhani' || b.type === 'burj' ? 4.1 : 2.8);
+        const topY =
+          baseH +
+          (b.type === 'wonder'
+            ? 6.6
+            : b.type === 'castle'
+              ? 5.2
+              : b.type === 'rajadhani' || b.type === 'burj'
+                ? 4.1
+                : 2.8);
         const tp = this.cam3d.projectWorldToScreen(cx, cz, topY, cam);
         if (tp.visible) {
           const barW = Math.max(44, b.size * 22);
@@ -485,22 +494,32 @@ export class Renderer3D {
         }
       }
 
-      if (selected || b.isKeyObjective || b.garrisonedCount > 0 || b.townBellActive) {
+      if (selected || b.isKeyObjective || b.type === 'wonder' || b.garrisonedCount > 0 || b.townBellActive) {
         const lp = this.cam3d.projectWorldToScreen(cx, cz, baseH + 0.1, cam);
         if (lp.visible) {
           const cap = BUILDINGS[b.type].garrisonCapacity ?? 0;
+          const bOwner = playersById.get(b.ownerId);
+          const bCiv = bOwner ? CIVILIZATIONS[bOwner.civ] : undefined;
+          const displayName =
+            b.type === 'wonder' && bCiv
+              ? bCiv.wonderName
+              : b.type === 'castle' && bCiv
+                ? bCiv.castleName
+                : b.type === 'mandir' && bCiv
+                  ? bCiv.templeName
+                  : BUILDINGS[b.type].name;
           const garrisonTag =
             cap > 0 && (b.garrisonedCount > 0 || b.townBellActive)
               ? ` ${b.townBellActive ? '🔔' : '🛡'}${b.garrisonedCount}/${cap}`
               : '';
-          const label = `${b.isKeyObjective ? '★ ' : ''}${BUILDINGS[b.type].name}${garrisonTag}`;
+          const label = `${b.isKeyObjective || b.type === 'wonder' ? '★ ' : ''}${displayName}${garrisonTag}`;
           ctx.save();
           ctx.font = '700 11.5px system-ui, sans-serif';
           ctx.textAlign = 'center';
           ctx.strokeStyle = 'rgba(10, 7, 4, 0.94)';
           ctx.lineWidth = 3.2;
           ctx.strokeText(label, lp.x, lp.y + 24);
-          ctx.fillStyle = b.townBellActive ? '#ffb84d' : b.isKeyObjective ? '#ffd96b' : '#fff5d6';
+          ctx.fillStyle = b.townBellActive ? '#ffb84d' : b.isKeyObjective || b.type === 'wonder' ? '#ffd96b' : '#fff5d6';
           ctx.fillText(label, lp.x, lp.y + 24);
           ctx.restore();
         }
@@ -779,6 +798,16 @@ export class Renderer3D {
       const b = snapshot.buildings.find((bl) => bl.id === overlay.hoveredBuildingId);
       if (b) {
         const def = BUILDINGS[b.type];
+        const bOwner = playersById.get(b.ownerId);
+        const bCiv = bOwner ? CIVILIZATIONS[bOwner.civ] : undefined;
+        const civBuildingName =
+          b.type === 'wonder' && bCiv
+            ? bCiv.wonderName
+            : b.type === 'castle' && bCiv
+              ? bCiv.castleName
+              : b.type === 'mandir' && bCiv
+                ? bCiv.templeName
+                : def.name;
         if (def.isFarm && b.ownerId === viewerPlayerId) {
           const cx = b.tileX + b.size * 0.5;
           const cy = b.tileY + b.size * 0.5;
@@ -788,7 +817,7 @@ export class Renderer3D {
           title = `Khet Farm ${irrigated ? '(Eri Irrigated ★)' : ''}`;
           sub = `${Math.ceil(b.farmFoodLeft ?? 0)} Anna food remaining`;
         } else if (b.ownerId === viewerPlayerId && (def.garrisonCapacity ?? 0) > 0 && b.built) {
-          title = `${def.name} (🛡 ${b.garrisonedCount}/${def.garrisonCapacity} Garrisoned)`;
+          title = `${civBuildingName} (🛡 ${b.garrisonedCount}/${def.garrisonCapacity} Garrisoned)`;
           sub =
             overlay.selectedUnitIds.size > 0
               ? 'Right-click to garrison Kisans/foot troops inside for shelter & extra arrows'
@@ -796,9 +825,11 @@ export class Renderer3D {
                 ? 'Click to select · Press B for Town Bell · Press U to Ungarrison'
                 : 'Click to select · Press U to Ungarrison';
         } else if (b.ownerId !== viewerPlayerId) {
-          const owner = playersById.get(b.ownerId);
-          title = `${def.name} (${owner?.name ?? 'Enemy'})`;
+          title = `${civBuildingName} (${bOwner?.name ?? 'Enemy'})`;
           sub = `HP ${Math.ceil(b.hp)}/${b.maxHp} · Right-click to siege`;
+        } else if (b.type === 'wonder' || b.type === 'mandir') {
+          title = civBuildingName;
+          sub = b.type === 'wonder' ? bCiv?.wonderSubtitle ?? def.subtitle : def.subtitle;
         }
       }
     }

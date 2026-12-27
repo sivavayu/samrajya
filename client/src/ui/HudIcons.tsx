@@ -47,6 +47,15 @@ export const CivCrest: React.FC<{ civ: CivId; color: string; size?: number }> = 
         <path d="M9 7L21 10L16 13L21 16L9 17Z" fill="#f08218" stroke="#ffd066" strokeWidth="1" />
       </>
     )}
+    {civ === 'kakatiya' && (
+      <>
+        {/* Iconic Kakatiya Kala Thoranam Stone Archway Crest */}
+        <path d="M8.5 21V11.5M19.5 21V11.5" stroke="#f0b844" strokeWidth="2.1" strokeLinecap="round" />
+        <path d="M6.5 11.5H21.5M7.5 9.2H20.5" stroke="#ffd873" strokeWidth="1.7" strokeLinecap="round" />
+        <path d="M11 9.2C11 6.8 17 6.8 17 9.2" stroke="#f0b844" strokeWidth="1.5" fill="none" />
+        <circle cx="14" cy="6.6" r="1.3" fill="#ff5a52" />
+      </>
+    )}
   </svg>
 );
 
@@ -206,6 +215,25 @@ export const BuildingEmblem: React.FC<{ type: BuildingTypeId; size?: number }> =
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
         <polygon points="12,4 21,12 12,20 3,12" fill="#6e542a" stroke="#98c448" strokeWidth="1.4" />
         <path d="M7 12L12 7M9 15L15 9M12 17L17 12" stroke="#b8de52" strokeWidth="1.6" />
+      </svg>
+    );
+  }
+  if (type === 'wonder') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+        <path d="M3 20H21V17H3V20Z" fill="#d9c6a3" stroke="#fff0b8" strokeWidth="1.1" />
+        <path d="M7 17V12C7 8 12 5 12 5C12 5 17 8 17 12V17H7Z" fill="#f2c44e" stroke="#fff4c4" strokeWidth="1.2" />
+        <line x1="12" y1="2.2" x2="12" y2="5.5" stroke="#fff2a8" strokeWidth="1.6" />
+        <line x1="4.8" y1="17" x2="4.8" y2="9" stroke="#f5e6c8" strokeWidth="1.8" />
+        <line x1="19.2" y1="17" x2="19.2" y2="9" stroke="#f5e6c8" strokeWidth="1.8" />
+      </svg>
+    );
+  }
+  if (type === 'castle') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+        <path d="M3 20V8H6V11H9V6H11V9H13V6H15V11H18V8H21V20H3Z" fill="#9c8a74" stroke="#f0d9a8" strokeWidth="1.3" />
+        <path d="M10 20V14.5C10 13.2 14 13.2 14 14.5V20H10Z" fill="#3b2615" />
       </svg>
     );
   }

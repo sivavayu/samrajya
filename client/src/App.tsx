@@ -429,7 +429,7 @@ export const App: React.FC = () => {
       {menuTab === 'skirmish' && (
         <main className="menu-grid">
           <section className="panel">
-            <h2>Choose Your Empire (6 Playable Civilizations)</h2>
+            <h2>Choose Your Empire (7 Playable Civilizations)</h2>
             <div className="civ-grid">
               {CIVILIZATION_LIST.map((civ) => (
                 <button
@@ -455,6 +455,11 @@ export const App: React.FC = () => {
                 <span className="pill">{activeCiv.motto}</span>
               </div>
               <p className="muted small">{activeCiv.summary}</p>
+              <div className="civ-landmarks-row">
+                <span>🏰 <strong>Castle:</strong> {activeCiv.castleName}</span>
+                <span>🛕 <strong>Temple:</strong> {activeCiv.templeName}</span>
+                <span>🏛 <strong>Wonder:</strong> {activeCiv.wonderName}</span>
+              </div>
               <ul>
                 {activeCiv.highlights.map((h, i) => (
                   <li key={i}>{h}</li>

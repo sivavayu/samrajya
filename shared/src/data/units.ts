@@ -937,6 +937,32 @@ export const UNITS: Record<UnitTypeId, UnitDefinition> = {
     description:
       'Maratha Unique Unit: Rugged Sahyadri mountain commando with +30% speed in forests & hills, Chauth raiding loot, and lethal strikes vs heavy armor & elephants.',
   },
+  lenka: {
+    id: 'lenka',
+    name: 'Kakatiya Lenka',
+    title: 'Telugu Oath-Bound Royal Shock Warrior',
+    branch: 'padati',
+    era: 3,
+    civOnly: 'kakatiya',
+    cost: { food: 65, wood: 0, gold: 45, stone: 0 },
+    trainTime: 19,
+    popCost: 1,
+    hp: 125,
+    attack: 15,
+    attackSpeed: 1.28,
+    range: 1.0,
+    meleeArmor: 3,
+    pierceArmor: 3,
+    speed: 2.7,
+    vision: 7,
+    radius: 0.36,
+    armorClasses: ['infantry', 'heavy_infantry'],
+    bonusVs: { cavalry: 7, heavy_infantry: 6, building: 4 },
+    outnumberedFury: true,
+    ability: 'chakravyuha',
+    description:
+      'Kakatiya Unique Unit: Sworn Telugu royal bodyguards of Orugallu armed with Deccan broadswords and iron bucklers. Deals bonus damage against cavalry & heavy infantry and fights with +25% fury when outnumbered.',
+  },
 };
 
 export const UNIT_LIST: UnitDefinition[] = Object.values(UNITS);

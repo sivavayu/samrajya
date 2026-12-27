@@ -6,13 +6,16 @@ export type ArchitectureStyle =
   | 'sultanate_dome'
   | 'vijayanagara_mandapa'
   | 'mughal_pietradura'
-  | 'maratha_bastion';
+  | 'maratha_bastion'
+  | 'kakatiya_vesara';
 
 export interface CivilizationBonuses {
   /** Multiplier on Baoli/Eri farm aura boost (default 0.20) */
   eriFarmBonus: number;
   /** Discount on Baoli/Eri building cost (0..1, e.g. 0.25 = 25% cheaper) */
   eriCostDiscount: number;
+  /** Discount on Bandar Dock cost (0..1, e.g. 0.25 = Motupalli Port Charter) */
+  dockDiscount: number;
   /** Bonus multiplier to Bazaar trade & trade cart gold */
   tradeGoldMultiplier: number;
   /** Passive gold per second per built Bazaar (Ayyavole guild / Iqta) */
@@ -75,7 +78,11 @@ export interface CivilizationDef {
     banner: string;
   };
   uniqueUnit: UnitTypeId;
-  uniqueUnitBuilding: 'sainik_shala' | 'ashvashala' | 'pilkhana' | 'topkhana';
+  uniqueUnitBuilding: 'sainik_shala' | 'ashvashala' | 'pilkhana' | 'topkhana' | 'castle';
+  castleName: string;
+  templeName: string;
+  wonderName: string;
+  wonderSubtitle: string;
   highlights: string[];
   bonuses: CivilizationBonuses;
 }
@@ -83,6 +90,7 @@ export interface CivilizationDef {
 const BASE_BONUSES: CivilizationBonuses = {
   eriFarmBonus: 0.2,
   eriCostDiscount: 0,
+  dockDiscount: 0,
   tradeGoldMultiplier: 1.0,
   bazaarGoldTrickle: 0,
   elephantBonus: 1.0,
@@ -126,6 +134,10 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     },
     uniqueUnit: 'velaikkarar',
     uniqueUnitBuilding: 'sainik_shala',
+    castleName: 'Gangaikonda Stone Fortress',
+    templeName: 'Dravidian Vimana Mandir',
+    wonderName: 'Brihadeeswarar Grand Temple',
+    wonderSubtitle: 'Great Living Chola Granite Vimana of Thanjavur (1010 CE)',
     highlights: [
       'Eri Irrigation: Baoli/Eri tanks cost 25% less and boost nearby farms by +35% (vs +20%).',
       'Ayyavole Guilds: +30% Bazaar trade gold and +0.6 passive Gold/s per Bazaar.',
@@ -159,6 +171,10 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     },
     uniqueUnit: 'marwari_lancer',
     uniqueUnitBuilding: 'ashvashala',
+    castleName: 'Chittorgarh Durga Castle',
+    templeName: 'Nagara Shikhara Mandir',
+    wonderName: 'Vijaya Stambha',
+    wonderSubtitle: 'Nine-Story Tower of Victory at Chittorgarh (1448 CE)',
     highlights: [
       'Durga Hill-Forts: Stone Walls, Gates, and Burj Towers cost 25% less and have +35% HP.',
       'Kshatriya Horsemanship: Cavalry train 25% faster at Ashvashalas.',
@@ -191,6 +207,10 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     },
     uniqueUnit: 'iqta_horseman',
     uniqueUnitBuilding: 'ashvashala',
+    castleName: 'Tughlaqabad Citadel Qila',
+    templeName: 'Alai Darwaza Madrasa',
+    wonderName: 'Qutb Minar Victory Tower',
+    wonderSubtitle: 'Fluted Red Sandstone Victory Minaret of Delhi (1199 CE)',
     highlights: [
       'Alauddin’s Regulated Bazaar: Market returns 90% value (vs 75%) and all units cost 12% less.',
       'Iqta Administration: +15% Gold mining and passive tax trickle scaling with population.',
@@ -224,6 +244,10 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     },
     uniqueUnit: 'nayaka_elephant',
     uniqueUnitBuilding: 'pilkhana',
+    castleName: 'Hampi Raya Fortress',
+    templeName: 'Raya Gopuram & Mandapa',
+    wonderName: 'Vittala Stone Chariot & Gopuram',
+    wonderSubtitle: 'Granite Temple Chariot & Musical Pillars of Hampi (1513 CE)',
     highlights: [
       'Nayankara Network: Military buildings near a Rajadhani or Burj train units 30% faster.',
       'Spice & Diamond Trade: +20% Gold mining and +20% Bazaar trade income.',
@@ -256,6 +280,10 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     },
     uniqueUnit: 'zamburak',
     uniqueUnitBuilding: 'topkhana',
+    castleName: 'Lal Qila Imperial Fortress',
+    templeName: 'Imperial Marble Madrasa',
+    wonderName: 'Taj Mahal',
+    wonderSubtitle: 'White Makrana Marble Mausoleum & Charbagh of Agra (1648 CE)',
     highlights: [
       'Mansabdari Administration: +5 population capacity per Rajadhani & Burj; Era advancement 20% faster.',
       'Imperial Karkhanas: Lohakara & Gunpowder technologies cost 25% less; gunpowder units deal +15% damage.',
@@ -290,6 +318,10 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
     },
     uniqueUnit: 'mavala',
     uniqueUnitBuilding: 'sainik_shala',
+    castleName: 'Pratapgad Sahyadri Qila',
+    templeName: 'Hemadpanti Mandir & Deepamala',
+    wonderName: 'Raigad Coronation Nagarkhana',
+    wonderSubtitle: 'Mountain Sovereign Citadel & Throne Canopy of Swarajya (1674 CE)',
     highlights: [
       'Ganimi Kava & Chauth: Damaging enemy buildings, villagers, or trade carts loots 6 Gold per strike.',
       'Sahyadri Hill-Forts: Walls, Gates, and Burj Towers build 40% faster and units gain +2 armor on hills.',
@@ -302,6 +334,45 @@ export const CIVILIZATIONS: Record<CivId, CivilizationDef> = {
       fortificationBuildSpeed: 1.4,
       hillArmorBonus: 2,
       bargirSpeedBonus: 1.15,
+    },
+  },
+  kakatiya: {
+    id: 'kakatiya',
+    name: 'Kakatiya Empire',
+    region: 'Telugu Deccan (Orugallu / Warangal & Coastal Andhra)',
+    eraSpan: 'c. 1083–1323 CE',
+    motto: 'Chain of Tanks, Black Granite & the Kakatiya Kala Thoranam',
+    summary:
+      'Celebrated Telugu dynasty of Warangal led by Ganapati Deva, Queen Rudrama Devi, and Prataparudra II. Renowned for cascading Cheruvu irrigation tanks, concentric granite forts with iconic Kala Thoranam arches, Motupalli maritime commerce, and oath-bound Lenka warriors.',
+    architecture: 'kakatiya_vesara',
+    palette: {
+      primary: '#a82632',
+      accent: '#f0b844',
+      stone: '#6e6a64',
+      roof: '#8f2228',
+      banner: '#d43838',
+    },
+    uniqueUnit: 'lenka',
+    uniqueUnitBuilding: 'sainik_shala',
+    castleName: 'Orugallu Warangal Fort',
+    templeName: 'Thousand Pillar Trikuta Mandir',
+    wonderName: 'Ramappa Temple & Kala Thoranam',
+    wonderSubtitle: 'UNESCO Floating-Brick Star Temple & Stone Archways (1213 CE)',
+    highlights: [
+      'Chain-of-Tanks (Cheruvu): Baoli/Eri reservoirs cost 20% less and boost nearby farms by +30%.',
+      'Warangal Granite Masonry: Castles, Walls, Gates, and Burj Towers have +25% HP and build 25% faster.',
+      'Motupalli Abhaya Charter: Bandar Docks cost 25% less; +25% Bazaar & Dhow trade gold; +15% faster military training near Forts & Citadels (Nayankara roots).',
+      'Unique Unit — Kakatiya Lenka: Oath-bound Telugu royal shock warrior with bonus vs cavalry & heavy infantry and fierce fury when outnumbered.',
+    ],
+    bonuses: {
+      ...BASE_BONUSES,
+      eriFarmBonus: 0.3,
+      eriCostDiscount: 0.2,
+      dockDiscount: 0.25,
+      fortificationHpMult: 1.25,
+      fortificationBuildSpeed: 1.25,
+      tradeGoldMultiplier: 1.25,
+      nayankaraAuraSpeed: 1.15,
     },
   },
 };

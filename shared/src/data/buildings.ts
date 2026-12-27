@@ -30,6 +30,8 @@ export interface BuildingDefinition {
   isTemple?: boolean;
   isDock?: boolean;
   isFortification?: boolean;
+  isCastle?: boolean;
+  isWonder?: boolean;
   category: 'economy' | 'military' | 'defense' | 'civic';
   hotkey: string;
   description: string;
@@ -191,11 +193,11 @@ export const BUILDINGS: Record<BuildingTypeId, BuildingDefinition> = {
     pierceArmor: 5,
     vision: 6,
     popProvided: 0,
-    trains: ['paik', 'bhala', 'khandayat', 'velaikkarar', 'mavala'],
+    trains: ['paik', 'bhala', 'khandayat', 'velaikkarar', 'mavala', 'lenka'],
     category: 'military',
     hotkey: 'B',
     description:
-      'Trains Padati infantry: Paik Levies, Bhala Spearmen, Khandayat Swordsmen, plus Chola Velaikkarar and Maratha Mavala Guerrillas.',
+      'Trains Padati infantry: Paik Levies, Bhala Spearmen, Khandayat Swordsmen, plus Chola Velaikkarar, Maratha Mavala Guerrillas, and Kakatiya Lenkas.',
   },
   dhanush_shala: {
     id: 'dhanush_shala',
@@ -363,7 +365,61 @@ export const BUILDINGS: Record<BuildingTypeId, BuildingDefinition> = {
     category: 'defense',
     hotkey: 'W',
     description:
-      'Elevated stone bastion guarding passes and villages. Shelters up to 5 villagers or walking land troops for healing and extra arrow volleys; Rajputs build cheaper, tougher Burjs.',
+      'Elevated stone bastion guarding passes and villages. Shelters up to 5 villagers or walking land troops for healing and extra arrow volleys; Rajputs and Kakatiyas build tougher Burjs.',
+  },
+  castle: {
+    id: 'castle',
+    name: 'Qila Castle',
+    subtitle: 'Imperial Stone Fortress & Stronghold',
+    era: 3,
+    cost: { food: 0, wood: 0, gold: 0, stone: 550 },
+    buildTime: 65,
+    size: 3,
+    hp: 3600,
+    meleeArmor: 7,
+    pierceArmor: 11,
+    vision: 12,
+    popProvided: 20,
+    attack: 18,
+    attackRange: 9.0,
+    attackSpeed: 1.25,
+    garrisonCapacity: 20,
+    trains: [
+      'velaikkarar',
+      'marwari_lancer',
+      'iqta_horseman',
+      'nayaka_elephant',
+      'zamburak',
+      'mavala',
+      'lenka',
+      'manjaniq',
+      'baan_cart',
+    ],
+    isFortification: true,
+    isCastle: true,
+    category: 'defense',
+    hotkey: 'Q',
+    description:
+      'Monumental Era 3 stone fortress unique to each empire! Shelters up to 20 troops, fires devastating multi-arrow volleys, provides +20 population, and trains your Empire Unique Unit & heavy siege.',
+  },
+  wonder: {
+    id: 'wonder',
+    name: 'Mahavastu Wonder',
+    subtitle: 'Imperial Monument of Victory',
+    era: 4,
+    cost: { food: 0, wood: 800, gold: 800, stone: 800 },
+    buildTime: 105,
+    size: 4,
+    hp: 4800,
+    meleeArmor: 5,
+    pierceArmor: 10,
+    vision: 10,
+    popProvided: 0,
+    isWonder: true,
+    category: 'civic',
+    hotkey: 'V',
+    description:
+      'Crowning architectural marvel of your civilization (Taj Mahal, Brihadeeswarar, Ramappa Temple, Qutb Minar, Vijaya Stambha, Vittala Chariot, or Raigad Nagarkhana). Defend it until the countdown finishes to achieve Wonder Victory!',
   },
   wall: {
     id: 'wall',

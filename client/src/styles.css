@@ -1812,6 +1812,106 @@ select:focus {
   z-index: 100;
 }
 
+.civ-landmarks-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12px;
+  color: #f3dfb0;
+  background: rgba(212, 160, 55, 0.09);
+  border: 1px solid rgba(212, 160, 55, 0.22);
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin-top: 8px;
+}
+
+.wonder-banner {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 18px;
+  border-radius: 99px;
+  font-size: 13px;
+  z-index: 40;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+}
+
+.wonder-banner.friendly {
+  background: linear-gradient(135deg, rgba(48, 34, 12, 0.94), rgba(88, 62, 16, 0.94));
+  border: 1.5px solid #ffd866;
+  color: #fff4cc;
+}
+
+.wonder-banner.hostile {
+  background: linear-gradient(135deg, rgba(84, 18, 18, 0.95), rgba(132, 28, 22, 0.95));
+  border: 1.5px solid #ff7a66;
+  color: #ffe8e4;
+}
+
+.wonder-timer {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 15px;
+  font-weight: 800;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: rgba(0, 0, 0, 0.42);
+  color: #ffe066;
+}
+
+.confirm-dialog {
+  width: min(460px, 92vw);
+  background: linear-gradient(180deg, rgba(29, 20, 14, 0.98), rgba(18, 12, 8, 0.98));
+  border: 1.5px solid #e65a4c;
+  border-radius: 12px;
+  padding: 22px 24px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+}
+
+.confirm-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #ff9c8f;
+  background: rgba(214, 56, 48, 0.22);
+  border: 1px solid rgba(255, 118, 102, 0.45);
+  padding: 3px 9px;
+  border-radius: 99px;
+  margin-bottom: 10px;
+}
+
+.confirm-dialog h3 {
+  margin: 0 0 8px;
+  color: #ffe7b8;
+  font-size: 20px;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.btn-danger {
+  background: linear-gradient(180deg, #cf3c32 0%, #8f1d17 100%);
+  color: #fff4f2;
+  border: 1px solid #ff8b80;
+  border-radius: 7px;
+  padding: 10px 16px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-danger:hover {
+  filter: brightness(1.1);
+}
+
 @media (max-width: 960px) {
   .menu-grid,
   .lobby-grid,

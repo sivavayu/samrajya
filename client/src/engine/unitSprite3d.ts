@@ -278,8 +278,8 @@ export class UnitSprite3DBaker {
     v.drawCapsule(torsoLean, 0, chestZ + 0.24, headX, 0, headZ - 0.1, 0.11, 0.1, SKIN_MAT);
     v.drawEllipsoid(headX, 0, headZ, 0.22, 0.22, 0.24, SKIN_MAT);
 
-    if (type === 'velaikkarar') {
-      // Chola Tall Gilded Conical Crown-Helmet!
+    if (type === 'velaikkarar' || type === 'lenka') {
+      // Chola / Kakatiya Tall Gilded Conical Crown-Helmet!
       v.drawDome(headX, 0, headZ + 0.08, 0.26, 0.42, GOLD_MAT, false);
       v.drawEllipsoid(headX, 0, headZ + 0.52, 0.07, 0.07, 0.09, GOLD_MAT);
     } else if (type === 'mavala') {

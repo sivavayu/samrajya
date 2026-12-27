@@ -4,7 +4,8 @@ export type CivId =
   | 'sultanate'
   | 'vijayanagara'
   | 'mughal'
-  | 'maratha';
+  | 'maratha'
+  | 'kakatiya';
 
 export type EraNumber = 1 | 2 | 3 | 4;
 
@@ -103,7 +104,8 @@ export type UnitTypeId =
   | 'iqta_horseman'
   | 'nayaka_elephant'
   | 'zamburak'
-  | 'mavala';
+  | 'mavala'
+  | 'lenka';
 
 export type BuildingTypeId =
   | 'rajadhani'
@@ -122,6 +124,8 @@ export type BuildingTypeId =
   | 'bazaar'
   | 'mandir'
   | 'burj'
+  | 'castle'
+  | 'wonder'
   | 'wall'
   | 'gate';
 
@@ -506,6 +510,17 @@ export interface FogSnapshot {
   cells: number[];
 }
 
+export interface WonderCountdownInfo {
+  playerId: number;
+  playerName: string;
+  team: number;
+  buildingId: number;
+  civ: CivId;
+  wonderName: string;
+  secondsLeft: number;
+  totalSeconds: number;
+}
+
 export interface GameSnapshot {
   tick: number;
   timeSec: number;
@@ -514,6 +529,7 @@ export interface GameSnapshot {
   scenarioObjective?: string;
   winnerTeam: number | null;
   victoryReason?: string;
+  wonderCountdown?: WonderCountdownInfo | null;
   players: PlayerState[];
   units: UnitState[];
   buildings: BuildingState[];

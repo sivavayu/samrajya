@@ -190,10 +190,12 @@ export class AIController {
         this.tryBuildNear(sim, player, 'ashvashala', anchorX, anchorY, 5, 12, builder.id);
       } else if (player.era >= 2 && !hasBuilding('lohakara')) {
         this.tryBuildNear(sim, player, 'lohakara', anchorX, anchorY, 4, 10, builder.id);
-      } else if (player.era >= 2 && !hasBuilding('bazaar') && (player.civ === 'chola' || player.civ === 'sultanate' || player.civ === 'vijayanagara')) {
+      } else if (player.era >= 2 && !hasBuilding('bazaar') && (player.civ === 'chola' || player.civ === 'sultanate' || player.civ === 'vijayanagara' || player.civ === 'kakatiya')) {
         this.tryBuildNear(sim, player, 'bazaar', anchorX, anchorY, 5, 11, builder.id);
-      } else if (player.era >= 2 && !hasBuilding('burj') && (player.civ === 'rajput' || player.civ === 'maratha')) {
+      } else if (player.era >= 2 && !hasBuilding('burj') && (player.civ === 'rajput' || player.civ === 'maratha' || player.civ === 'kakatiya')) {
         this.tryBuildNear(sim, player, 'burj', anchorX, anchorY, 6, 12, builder.id);
+      } else if (player.era >= 3 && !hasBuilding('castle') && player.resources.stone >= 550) {
+        this.tryBuildNear(sim, player, 'castle', anchorX, anchorY, 6, 13, builder.id);
       } else if (player.era >= 3 && !hasBuilding('pilkhana') && (player.civ === 'vijayanagara' || player.civ === 'chola' || diff === 'hard')) {
         this.tryBuildNear(sim, player, 'pilkhana', anchorX, anchorY, 6, 12, builder.id);
       } else if (player.era >= 2 && !hasBuilding('topkhana') && (player.civ === 'mughal' || player.civ === 'sultanate' || player.era >= 3)) {

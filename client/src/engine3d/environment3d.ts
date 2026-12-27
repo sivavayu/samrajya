@@ -15,7 +15,7 @@ export class Environment3D {
 
   // Sun shines from WNW afternoon angle (casts rich SE shadows matching AoE IV hero lighting!)
   readonly sunDir = new THREE.Vector3(-0.62, 0.72, -0.32).normalize();
-  private readonly shadowSpan = 28;
+  private readonly shadowSpan = 40;
   private readonly shadowMapSize = 2048;
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene) {
@@ -27,7 +27,7 @@ export class Environment3D {
     scene.environment = this.envRT.texture;
     scene.environmentIntensity = 0.78;
     scene.background = new THREE.Color('#0c0a07');
-    scene.fog = new THREE.FogExp2('#1c2226', 0.0052);
+    scene.fog = new THREE.FogExp2('#1c2226', 0.0034);
     skyTex.dispose();
     pmrem.dispose();
 

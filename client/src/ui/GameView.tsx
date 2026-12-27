@@ -7,6 +7,7 @@ import {
   ERAS,
   TECHS,
   UNITS,
+  type BuildingState,
   type BuildingTypeId,
   type EraNumber,
   type FogSnapshot,
@@ -19,6 +20,7 @@ import {
   type UnitTypeId,
 } from '@samrajya/shared';
 import { soundEngine } from '../audio/soundEngine';
+import { voiceEngine } from '../audio/voiceEngine';
 import { RTSInputController, type SelectionSnapshot } from '../engine/inputController';
 import { clampCamera, type CameraState } from '../engine/iso';
 import { IsoRenderer } from '../engine/renderer';
@@ -75,7 +77,7 @@ export const GameView: React.FC<GameViewProps> = ({
   const cameraRef = useRef<CameraState>({
     worldX: map.width / 2,
     worldY: map.height / 2,
-    zoom: 1.0,
+    zoom: 0.55,
     viewWidth: window.innerWidth,
     viewHeight: window.innerHeight,
   });
@@ -92,8 +94,13 @@ export const GameView: React.FC<GameViewProps> = ({
   const [buildTab, setBuildTab] = useState<'economy' | 'military' | 'defense' | 'civic'>('economy');
   const [muted, setMuted] = useState(soundEngine.isMuted());
   const [musicOn, setMusicOn] = useState(soundEngine.isMusicEnabled());
-  const [edgePan, setEdgePan] = useState(false);
+  const [voicesOn, setVoicesOn] = useState(voiceEngine.isEnabled());
+  const [edgePan, setEdgePan] = useState(true);
   const [wasdPan, setWasdPan] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false,
+  );
+  const [pendingDeleteBuilding, setPendingDeleteBuilding] = useState<BuildingState | null>(null);
   const [toasts, setToasts] = useState<Array<{ id: number; text: string }>>([]);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
@@ -115,8 +122,11 @@ export const GameView: React.FC<GameViewProps> = ({
   // Start dynamic Medieval Indian Raga soundtrack on entering match, stop cleanly on exit
   useEffect(() => {
     soundEngine.startMusic();
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
     return () => {
       soundEngine.stopMusic();
+      document.removeEventListener('fullscreenchange', onFsChange);
     };
   }, []);
 
@@ -213,6 +223,7 @@ export const GameView: React.FC<GameViewProps> = ({
       onGridHotkey: (k) => gridHotkeyHandlerRef.current(k),
       onToggleTechTree: () => onOpenTechTreeRef.current(),
       onToggleCodex: () => onOpenCodexRef.current(),
+      onRequestDeleteBuilding: (b) => setPendingDeleteBuilding(b),
       projectToScreen: engine3d ? engine3d.projectToScreen : undefined,
       unprojectToWorld: engine3d ? engine3d.unprojectToWorld : undefined,
     });
@@ -379,6 +390,7 @@ export const GameView: React.FC<GameViewProps> = ({
     const def = BUILDINGS[type];
     let mult = 1;
     if (type === 'baoli') mult *= 1 - myCiv.bonuses.eriCostDiscount;
+    if (type === 'bandar') mult *= 1 - myCiv.bonuses.dockDiscount;
     if (def.isFortification) mult *= 1 - myCiv.bonuses.fortificationDiscount;
     return {
       food: Math.round(def.cost.food * mult),
@@ -386,6 +398,13 @@ export const GameView: React.FC<GameViewProps> = ({
       gold: Math.round(def.cost.gold * mult),
       stone: Math.round(def.cost.stone * mult),
     };
+  };
+
+  const getCivBuildingLabel = (type: BuildingTypeId): string => {
+    if (type === 'castle') return myCiv.castleName;
+    if (type === 'mandir') return myCiv.templeName;
+    if (type === 'wonder') return myCiv.wonderName;
+    return BUILDINGS[type].name;
   };
 
   const getDiscountedUnitCost = (type: UnitTypeId): ResourceStock => {
@@ -673,7 +692,7 @@ export const GameView: React.FC<GameViewProps> = ({
           </button>
           <button
             className={`hud-btn ${edgePan ? 'active-green' : ''}`}
-            title="Toggle screen-edge camera panning"
+            title="Toggle smooth mouse-to-edge-of-screen camera panning (AoE II style)"
             onClick={() => {
               const next = !edgePan;
               setEdgePan(next);
@@ -681,6 +700,32 @@ export const GameView: React.FC<GameViewProps> = ({
             }}
           >
             Edge
+          </button>
+          <button
+            className={`hud-btn ${isFullscreen ? 'active-green' : ''}`}
+            title="Toggle Fullscreen for seamless browser edge-of-screen panning"
+            onClick={() => {
+              if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen?.().catch(() => {
+                  addToast('Fullscreen was blocked by the browser.');
+                });
+              } else {
+                document.exitFullscreen?.().catch(() => {});
+              }
+            }}
+          >
+            ⛶
+          </button>
+          <button
+            className={`hud-btn ${voicesOn && !muted ? 'active-green' : ''}`}
+            title="Toggle AoE II Unit Voice Responses (Kisans, Warriors, Monks, Cavalry)"
+            onClick={() => {
+              const next = !voicesOn;
+              setVoicesOn(next);
+              voiceEngine.setEnabled(next);
+            }}
+          >
+            {voicesOn ? '🗣' : '🔇🗣'}
           </button>
           <button
             className={`hud-btn ${musicOn && !muted ? 'active-green' : ''}`}
@@ -709,7 +754,7 @@ export const GameView: React.FC<GameViewProps> = ({
             title="Open Civilization Tech Tree (Hotkey: F5)"
             onClick={onOpenTechTree}
           >
-            Tech Tree
+            Tech
           </button>
           <button
             className="hud-btn"
@@ -745,6 +790,24 @@ export const GameView: React.FC<GameViewProps> = ({
           <strong>Objective:</strong> {snapshot.scenarioObjective}
         </div>
       )}
+
+      {/* WONDER VICTORY COUNTDOWN BANNER */}
+      {snapshot.wonderCountdown && (() => {
+        const wc = snapshot.wonderCountdown;
+        const isFriendlyWonder = me ? wc.team === me.team : false;
+        return (
+          <div className={`wonder-banner ${isFriendlyWonder ? 'friendly' : 'hostile'}`}>
+            <span>🏛</span>
+            <strong>{wc.playerName}’s {wc.wonderName}</strong>
+            <span>
+              {isFriendlyWonder
+                ? `stands! Defend for Wonder Victory:`
+                : `stands! Destroy it before Wonder Victory:`}
+            </span>
+            <span className="wonder-timer">{fmtClock(wc.secondsLeft)}</span>
+          </div>
+        );
+      })()}
 
       {/* TOAST ALERTS */}
       <div className="toast-stack">
@@ -973,11 +1036,22 @@ export const GameView: React.FC<GameViewProps> = ({
           {selectedBuilding && selectedUnits.length === 0 && (() => {
             const b = selectedBuilding;
             const def = BUILDINGS[b.type];
+            const bOwner = snapshot.players.find((p) => p.id === b.ownerId);
+            const bCiv = bOwner ? CIVILIZATIONS[bOwner.civ] : myCiv;
+            const displayName =
+              b.type === 'castle'
+                ? bCiv.castleName
+                : b.type === 'mandir'
+                  ? bCiv.templeName
+                  : b.type === 'wonder'
+                    ? bCiv.wonderName
+                    : def.name;
+            const displaySub = b.type === 'wonder' ? bCiv.wonderSubtitle : def.subtitle;
             return (
               <div className="inspector-single">
                 <div className="inspector-title">
-                  <strong>{def.name}</strong>
-                  <span className="pill">{def.subtitle}</span>
+                  <strong>{displayName}</strong>
+                  <span className="pill">{displaySub}</span>
                 </div>
                 <div className="hp-bar-lg">
                   <div
@@ -999,7 +1073,7 @@ export const GameView: React.FC<GameViewProps> = ({
                       🛡 Garrisoned: {b.garrisonedCount} / {def.garrisonCapacity}
                     </span>
                     {b.garrisonedCount > 0 && (
-                      <span>+{Math.min(6, Math.ceil(b.garrisonedCount * 0.65))} Bonus Arrows</span>
+                      <span>+{Math.min(def.isCastle ? 8 : 6, Math.ceil(b.garrisonedCount * 0.65))} Bonus Arrows</span>
                     )}
                     {b.townBellActive && <span style={{ color: '#ffb84d' }}>🔔 Town Bell Active</span>}
                   </div>
@@ -1088,18 +1162,19 @@ export const GameView: React.FC<GameViewProps> = ({
                   const cost = getDiscountedBuildingCost(b.id);
                   const affordable = canAfford(cost);
                   const hk = GRID_KEYS[idx];
+                  const label = getCivBuildingLabel(b.id);
                   return (
                     <button
                       key={b.id}
-                      className={`cmd-btn ${selection.buildMode === b.id ? 'selected' : ''}`}
+                      className={`cmd-btn ${selection.buildMode === b.id ? 'selected' : ''} ${b.isWonder || b.isCastle ? 'unique-btn' : ''}`}
                       disabled={locked || !affordable}
-                      title={`${b.name} [${hk}] (${b.subtitle}) — ${b.description}${b.id === 'wall' ? ' (Click & Drag to build a continuous wall!)' : ''}`}
+                      title={`${label} [${hk}] (${b.subtitle}) — ${b.description}${b.id === 'wall' ? ' (Click & Drag to build a continuous wall!)' : ''}`}
                       onClick={() => controllerRef.current?.setBuildMode(b.id)}
                     >
                       {hk && <span className="hotkey-badge">{hk}</span>}
                       <span className="cmd-head">
                         <BuildingEmblem type={b.id} size={15} />
-                        <span className="cmd-name">{b.name}</span>
+                        <span className="cmd-name">{b.id === 'wonder' ? '🏛 Wonder' : b.id === 'castle' ? '🏰 Castle' : b.name}</span>
                       </span>
                       <span className="cmd-cost">
                         {locked ? `Era ${b.era}` : fmtCost(cost)}
@@ -1407,6 +1482,52 @@ export const GameView: React.FC<GameViewProps> = ({
           })()}
         </div>
       </div>
+
+      {/* RAJADHANI / WONDER SAFE-DELETE CONFIRMATION MODAL */}
+      {pendingDeleteBuilding && (() => {
+        const isRajadhani = pendingDeleteBuilding.type === 'rajadhani';
+        const rajadhaniCount = snapshot.buildings.filter(
+          (b) => b.ownerId === playerId && b.type === 'rajadhani' && b.hp > 0,
+        ).length;
+        const bName = isRajadhani ? 'Rajadhani Citadel' : myCiv.wonderName;
+        return (
+          <div className="modal-backdrop confirm-modal" onClick={() => setPendingDeleteBuilding(null)}>
+            <div className="confirm-dialog" onClick={(e) => e.stopPropagation()}>
+              <div className="confirm-badge">⚠ CRITICAL BUILDING SELECTED</div>
+              <h3>Demolish {bName}?</h3>
+              <p className="muted small">
+                {isRajadhani
+                  ? rajadhaniCount <= 1
+                    ? 'Warning: This is your ONLY Rajadhani Citadel! Deleting it will leave your empire unable to train Kisan villagers or advance Historical Eras and can cost you the match.'
+                    : `Warning: You have selected your Rajadhani Citadel for deletion (you currently have ${rajadhaniCount} Citadels). Are you sure you want to demolish it?`
+                  : `Warning: You have selected your ${myCiv.wonderName} Wonder for deletion! Demolishing it will cancel Wonder Victory.`}
+              </p>
+              <div className="confirm-actions">
+                <button
+                  className="btn-primary"
+                  autoFocus
+                  onClick={() => setPendingDeleteBuilding(null)}
+                >
+                  Cancel — Keep {isRajadhani ? 'Rajadhani' : 'Wonder'}
+                </button>
+                <button
+                  className="btn-danger"
+                  onClick={() => {
+                    onCommand({
+                      type: 'delete_entity',
+                      entityId: pendingDeleteBuilding.id,
+                      isBuilding: true,
+                    });
+                    setPendingDeleteBuilding(null);
+                  }}
+                >
+                  Confirm Demolish
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* POST-GAME TIMELINE STATS OVERLAY */}
       {snapshot.winnerTeam !== null && (
