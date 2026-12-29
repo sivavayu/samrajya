@@ -173,7 +173,7 @@ export class GameSimulation {
   private tmpOrcaSteer: Vec2 = { x: 0, y: 0 };
   private tmpFlank: { x: number; y: number; id?: number } = { x: 0, y: 0 };
   private resourceVersion = 1;
-  private cachedExploredRes = new Map<number, { fogVer: number; resVer: number; list: ResourceNode[] }>();
+  private cachedExploredRes = new Map<number, { fogVer: number; resVer: number; resMapSize: number; list: ResourceNode[] }>();
   private repathsThisTick = 0;
   private sepForceUntilTick = 4;
   private unitNav = new Map<number, UnitNavMeta>();
@@ -490,7 +490,10 @@ export class GameSimulation {
         removed = true;
       }
     }
-    if (removed) this.navDirty = true;
+    if (removed) {
+      this.navDirty = true;
+      this.resourceVersion++;
+    }
   }
 
   private pushEvent(partial: Omit<GameEvent, 'id' | 'tick'>): void {
@@ -3678,6 +3681,7 @@ export class GameSimulation {
       if (Math.hypot(tx - u.x, ty - u.y) <= temple.size * 0.65 + 1.1) {
         temple.garrisonedRelics++;
         this.resources.delete(u.carryingRelicId);
+        this.resourceVersion++;
         u.carryingRelicId = undefined;
         u.order = { type: 'idle' };
         this.pushEvent({
@@ -5823,7 +5827,12 @@ export class GameSimulation {
     const fogVer = revealAll ? 0 : this.fog.getTeamVersion(viewerTeam);
     const cachedRes = this.cachedExploredRes.get(cacheKey);
     let resourcesOut: ResourceNode[];
-    if (cachedRes && cachedRes.fogVer === fogVer && cachedRes.resVer === this.resourceVersion) {
+    if (
+      cachedRes &&
+      cachedRes.fogVer === fogVer &&
+      cachedRes.resVer === this.resourceVersion &&
+      cachedRes.resMapSize === this.resources.size
+    ) {
       resourcesOut = cachedRes.list;
     } else {
       resourcesOut = [];
@@ -5839,7 +5848,12 @@ export class GameSimulation {
           if (fogBytes[ty * mapW + tx] >= 1) resourcesOut.push(r);
         }
       }
-      this.cachedExploredRes.set(cacheKey, { fogVer, resVer: this.resourceVersion, list: resourcesOut });
+      this.cachedExploredRes.set(cacheKey, {
+        fogVer,
+        resVer: this.resourceVersion,
+        resMapSize: this.resources.size,
+        list: resourcesOut,
+      });
     }
 
     // Never expose enemy resource dropoff numbers (+12 Anna / Wood) or enemy Chauth popups!

@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import type { ClientMessage, ServerMessage } from '@samrajya/shared';
+import {
+  decodeFogRle,
+  encodeFogRle,
+  GameSimulation,
+  isWireSnapshot,
+  WirePlayerEncoder,
+  WireSnapshotDecoder,
+  type ClientMessage,
+  type FogSnapshot,
+  type ServerMessage,
+} from '@samrajya/shared';
 import { createSamrajyaServer } from '../server/src/index';
 
 function connectClient(port: number) {
@@ -154,5 +164,171 @@ describe('Authoritative WebSocket Multiplayer, Room Sync & Reconnects', () => {
 
     expect(reJoined.playerId).toBe(guestJoined.playerId);
     expect(reStarted.snapshot.tick).toBeGreaterThan(0);
+  });
+
+  it('losslessly encodes/decodes 128x128 3-state Fog of War RLE with >20x compression', () => {
+    const w = 128;
+    const h = 128;
+    const cells = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const d1 = Math.hypot(x - 24, y - 24);
+        const d2 = Math.hypot(x - 86, y - 62);
+        cells[y * w + x] = d1 < 12 || d2 < 9 ? 2 : d1 < 28 || d2 < 20 ? 1 : 0;
+      }
+    }
+    const fog: FogSnapshot = { width: w, height: h, version: 42, cells };
+    const rle = encodeFogRle(fog);
+    const decoded = decodeFogRle(rle);
+
+    expect(decoded.width).toBe(w);
+    expect(decoded.height).toBe(h);
+    expect(decoded.version).toBe(42);
+    expect(decoded.cells.length).toBe(cells.length);
+    for (let i = 0; i < cells.length; i++) {
+      if (decoded.cells[i] !== cells[i]) {
+        throw new Error(`Fog mismatch at cell ${i}: got ${decoded.cells[i]}, want ${cells[i]}`);
+      }
+    }
+
+    const rawBytes = JSON.stringify({ width: w, height: h, cells: Array.from(cells) }).length;
+    const rleBytes = JSON.stringify(rle).length;
+    expect(rawBytes / rleBytes).toBeGreaterThan(20);
+  });
+
+  it('round-trips compact delta WireGameSnapshots (units, delta resources, fog, effects) at >5x smaller size', () => {
+    const sim = new GameSimulation({
+      mapPreset: 'kaveri_delta',
+      mapSize: 'large',
+      pace: 'blitz',
+      seed: 1337,
+      players: [
+        { id: 1, name: 'Chola', civ: 'chola', team: 1, color: '#e67e22', isAI: false },
+        { id: 2, name: 'Mughal', civ: 'mughal', team: 2, color: '#3498db', isAI: false },
+      ],
+    });
+
+    // Spawn 120 units in active skirmish + active gathering to exercise all fields
+    for (let i = 0; i < 60; i++) {
+      sim.createUnit(1, i % 3 === 0 ? 'war_elephant' : i % 3 === 1 ? 'velaikkarar' : 'cannon', 42 + (i % 10), 42 + Math.floor(i / 10));
+      sim.createUnit(2, i % 3 === 0 ? 'zamburak' : i % 3 === 1 ? 'baan_cart' : 'lancer', 54 + (i % 10), 42 + Math.floor(i / 10));
+    }
+    sim.step();
+
+    const encoder = new WirePlayerEncoder();
+    const decoder = new WireSnapshotDecoder();
+
+    // Frame 1: Full resource bootstrap + RLE fog
+    const full1 = sim.getSnapshot(1, []);
+    const wire1 = encoder.encode(full1, 1, true);
+    expect(isWireSnapshot(wire1)).toBe(true);
+    expect(wire1.rf).toBeDefined();
+    expect(wire1.f).toBeDefined();
+
+    const dec1 = decoder.decode(wire1);
+    expect(dec1.units.length).toBe(full1.units.length);
+    expect(dec1.buildings.length).toBe(full1.buildings.length);
+    expect(dec1.resources.length).toBe(full1.resources.length);
+    expect(dec1.fog?.cells.length).toBe(full1.fog?.cells.length);
+    for (let i = 0; i < full1.fog!.cells.length; i++) {
+      expect(dec1.fog!.cells[i]).toBe(full1.fog!.cells[i]);
+    }
+
+    // Mutate one explored resource (chop) & deplete another explored resource, then step sim!
+    const rMut = sim.resources.get(full1.resources[0].id)!;
+    const rDel = sim.resources.get(full1.resources[1].id)!;
+    rMut.amount = Math.max(1, rMut.amount - 25);
+    rMut.chopHits = 2;
+    sim.resources.delete(rDel.id);
+    sim.step();
+
+    // Frame 2: Delta resources only (no rf!), unchanged fog omitted!
+    const full2 = sim.getSnapshot(1, []);
+    const wire2 = encoder.encode(full2, 1, true);
+    expect(wire2.rf).toBeUndefined();
+    expect(wire2.ru?.some((t) => t[0] === rMut.id && t[5] === Math.round(rMut.amount))).toBe(true);
+    expect(wire2.rr?.includes(rDel.id)).toBe(true);
+
+    const dec2 = decoder.decode(wire2);
+    expect(dec2.resources.length).toBe(full2.resources.length);
+    const decodedMut = dec2.resources.find((r) => r.id === rMut.id);
+    expect(decodedMut?.amount).toBe(Math.round(rMut.amount));
+    expect(decodedMut?.chopHits).toBe(2);
+    expect(dec2.resources.find((r) => r.id === rDel.id)).toBeUndefined();
+
+    // Verify massive wire compression (>5x smaller than raw GameSnapshot JSON even before deflate!)
+    const rawSize = JSON.stringify(full2).length;
+    const wireSize = JSON.stringify(wire2).length;
+    expect(rawSize / wireSize).toBeGreaterThan(5);
+  });
+
+  it('syncs 4 live WebSocket players in a 240-unit extreme battle smoothly with compact wire snapshots', async () => {
+    srv = createSamrajyaServer(0, '127.0.0.1');
+    const port = await srv.start();
+
+    const clients = await Promise.all([
+      connectClient(port),
+      connectClient(port),
+      connectClient(port),
+      connectClient(port),
+    ]);
+    for (const c of clients) openSockets.push(c.ws);
+
+    clients[0].send({ type: 'create_room', playerName: 'CholaHost' });
+    const hostJoined = await clients[0].waitFor('room_joined');
+    const code = hostJoined.roomCode;
+
+    // Remove default AI in slot 1 so slots 1..3 hold real humans
+    clients[0].send({ type: 'update_slot', slotId: 1, action: 'remove_ai' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    for (let i = 1; i < 4; i++) {
+      clients[i].send({ type: 'join_room', roomCode: code, playerName: `Empire_${i + 1}` });
+      await clients[i].waitFor('room_joined');
+    }
+
+    const civs = ['chola', 'mughal', 'rajput', 'maratha'] as const;
+    const teams = [1, 2, 1, 2];
+    for (let i = 0; i < 4; i++) {
+      clients[i].send({ type: 'update_slot', slotId: i, civ: civs[i], team: teams[i], ready: true });
+    }
+    await new Promise((r) => setTimeout(r, 60));
+
+    clients[0].send({ type: 'start_game' });
+    const starts = await Promise.all(clients.map((c) => c.waitFor('game_started')));
+    const decoders = starts.map((s) => {
+      const dec = new WireSnapshotDecoder();
+      dec.seedFromFull(s.snapshot);
+      return dec;
+    });
+
+    // Escalate live server sim to 240+ combat units colliding in center!
+    const room = (srv.rooms as unknown as { rooms: Map<string, { loop: { sim: GameSimulation } }> }).rooms.get(code)!;
+    const sim = room.loop.sim;
+    const cx = sim.map.width / 2;
+    const cy = sim.map.height / 2;
+    for (let pid = 1; pid <= 4; pid++) {
+      const ids: number[] = [];
+      const sideX = pid === 1 || pid === 3 ? cx - 6 : cx + 3;
+      const sideY = pid <= 2 ? cy - 5 : cy + 1;
+      for (let k = 0; k < 60; k++) {
+        const uType = k % 4 === 0 ? 'war_elephant' : k % 4 === 1 ? 'cannon' : k % 4 === 2 ? 'lancer' : 'khandayat';
+        const u = sim.createUnit(pid, uType, sideX + (k % 10) * 0.7, sideY + Math.floor(k / 10) * 0.9);
+        ids.push(u.id);
+      }
+      sim.applyCommand(pid, { type: 'move', unitIds: ids, x: cx, y: cy, attackMove: true });
+    }
+
+    // All 4 clients receive & decode multiple wire snapshots cleanly during the 240+ unit clash
+    const snaps = await Promise.all(
+      clients.map((c) => c.waitFor('game_snapshot', (m) => m.snapshot.tick >= 6, 5000)),
+    );
+    for (let i = 0; i < 4; i++) {
+      expect(isWireSnapshot(snaps[i].snapshot)).toBe(true);
+      const decoded = decoders[i].decode(snaps[i].snapshot);
+      expect(decoded.tick).toBeGreaterThanOrEqual(6);
+      expect(decoded.units.length).toBeGreaterThan(20);
+      expect(decoded.resources.length).toBeGreaterThan(10);
+    }
   });
 });

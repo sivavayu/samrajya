@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './protocol.js';
+export * from './netWire.js';
 export * from './rng.js';
 export * from './data/eras.js';
 export * from './data/civilizations.js';

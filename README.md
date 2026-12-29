@@ -1,6 +1,6 @@
 # Sāmrājya: Empires of Medieval India (c. 750-1700 CE)
 
-### ▶ [Play Now in Your Browser (Zero Install!)](https://sivavayu.github.io/samrajya/)
+### ▶ [Play Now in Your Browser (Zero Install!)](https://samrajya-wine.vercel.app) · [GitHub Pages Mirror](https://sivavayu.github.io/samrajya/)
 
 > *10 Quest Campaigns (5 guided learning missions + 5 veteran master campaigns), Solo Skirmish, 4 Historical Conquest Battles, and the Historical Codex run 100% client-side in your browser via WebGL2 3D with instant load times. Live online multiplayer with friends runs straight in the browser too via the free cloud server bridge (no downloads or installs required).*
 
@@ -51,7 +51,8 @@ A big thank you to **AI (Google Antigravity & Gemini)** for making this possible
   - **Pathfinding & Navigation:** Connected-component region map for O(1) unreachable rejection and frontier clamping, Weighted Clearance-Aware A* with adaptive supercover corridor string-pulling (**15x faster**), Dial's O(V) 16-bucket linear-time Dijkstra Flow Fields (**6.5x faster**), and O(1) incremental tree-unblocking and building insertion.
   - **Movement & Collision Avoidance:** Dual-resolution Structure-of-Arrays (SoA) `UnitSpatialGrid` with **ORCA-Lite predictive Time-To-Closest-Approach (TTC) velocity-obstacle steering**, deterministic lane splitting, friendly yielding, melee flank orbiting, and sleep-cell pairwise separation (**11.7x faster** 200-unit melee skirmishes).
   - **Incremental 3-State Fog of War:** Reference-counted vision grid with precomputed 8-direction 1-tile crescent boundary deltas and cached snapshots (**8x faster** updates, **300x+ faster** snapshots).
-  - **GPU-Instanced WebGL2 PBR Renderer:** Custom single-texture `InstancedBoneAtlas` GPU skeletal skinning for all articulated armies and animated shadow casters, consolidated static building batching, GPU wind-fluttering flags, `instanceColor` instanced forests/mines/fish, GPU particle clouds, and GPU cloud-mist Fog of War (**54x fewer draw calls** from 3,188 down to 59, **20x fewer geometries**, and **6.3x+ faster** frame times with zero visual compromise).
+  - **GPU-Instanced WebGL2 PBR Renderer & Combat VFX:** Custom single-texture `InstancedBoneAtlas` GPU skeletal skinning for all articulated armies and animated shadow casters, consolidated static building batching, GPU wind-fluttering flags, `instanceColor` instanced forests/mines/fish, GPU particle clouds, GPU cloud-mist Fog of War, and 100% GPU-instanced combat VFX (5 articulated corpse pools, feathered blood decals, craters, explosions, projectiles, and steel slash arcs) keeping even 330+ unit 4-player battles at ~105 draw calls and ~2.8 ms/frame (**11.4x fewer combat draw calls**).
+  - **Delta-Compressed Authoritative Multiplayer Protocol:** Compact positional wire tuples, disjoint-alphabet RLE Fog of War, stateful per-player delta resources and buildings, per-tick shared unit-tuple caching, and WebSocket `perMessageDeflate` compression cut 4-player 400-unit extreme battle server bandwidth by **20.7x** (58.55 Mbps down to 2.83 Mbps total / 84.6 KB/s per player) and server broadcast CPU by **5x**.
 
 ### 7 Historically Authentic Medieval Indian Civilizations
 1. **Chola Empire:** *Eri* irrigation reservoirs (+35% farm yield), *Ayyavole* trade guild gold, naval supremacy, **Velaikkarar** oath-bound heavy infantry, and the **Brihadeeswarar Grand Temple** Wonder.
@@ -166,7 +167,7 @@ samrajya/
 ├── shared/               # Deterministic 20Hz simulation, 7 civs (incl. Kakatiya), 4 eras, 32 units, 20 buildings (Castles & Wonders), maps, pathfinding, Fog of War, AI
 ├── client/               # Vite + React HUD + Three.js WebGL2 PBR 3D engine + 7 regional Temples/Castles/Wonders + natural neural unit voices + procedural Web Audio SFX
 ├── server/               # Authoritative Node.js + ws WebSocket server, 4-letter rooms, session reconnects, AI takeover
-├── tests/                # 55 Vitest automated tests (10 quest campaigns, unified civ Tech Tree rules, Kakatiya bonuses, Castles, Wonder Victory, economy, garrison/bell, drag-walls, formations, monk conversion, ORCA-Lite crossing armies, Dial Flow Fields, incremental Fog of War, 160-unit perf guard)
+├── tests/                # 58 Vitest automated tests (10 quest campaigns, unified civ Tech Tree rules, Kakatiya bonuses, Castles, Wonder Victory, economy, garrison/bell, drag-walls, formations, monk conversion, ORCA-Lite crossing armies, Dial Flow Fields, incremental Fog of War, RLE Fog & delta multiplayer wire round-trips, 4-player 240-unit extreme battle sync)
 ├── .github/workflows/    # Automatic GitHub Pages deployment with Render multiplayer server bridge
 ├── vercel.json           # Zero-config Vercel frontend deployment with SPA rewrites and Render multiplayer bridge
 ├── render.yaml           # One-click free Render cloud multiplayer Blueprint

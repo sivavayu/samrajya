@@ -8,6 +8,7 @@ import type {
   MapPresetId,
   ScenarioId,
 } from './types.js';
+import type { WireGameSnapshot } from './netWire.js';
 
 export interface LobbySlot {
   slotId: number; // 0..7
@@ -84,7 +85,7 @@ export type ServerMessage =
       map: MapGrid;
       snapshot: GameSnapshot;
     }
-  | { type: 'game_snapshot'; snapshot: GameSnapshot }
+  | { type: 'game_snapshot'; snapshot: GameSnapshot | WireGameSnapshot }
   | { type: 'chat_message'; senderName: string; senderColor: string; text: string; time: number }
   | { type: 'error'; message: string }
   | { type: 'pong'; clientTime: number; serverTime: number };

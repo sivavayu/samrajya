@@ -78,7 +78,17 @@ export function createSamrajyaServer(port = PORT, host = HOST) {
     res.end('Samrajya Game Server running. Run Vite client in dev mode or build client/dist.');
   });
 
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws',
+    perMessageDeflate: {
+      zlibDeflateOptions: { level: 1, memLevel: 7 },
+      zlibInflateOptions: { chunkSize: 16 * 1024 },
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+      threshold: 1024,
+    },
+  });
 
   wss.on('connection', (ws) => {
     ws.on('message', (raw) => {

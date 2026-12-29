@@ -2,6 +2,7 @@ import {
   AIController,
   GameSimulation,
   SIM_TICK_HZ,
+  WireSnapshotDecoder,
   type ClientMessage,
   type GameCommand,
   type GameSnapshot,
@@ -190,6 +191,7 @@ export class GameClientNet {
   private session: StoredSession | null = null;
   private isLocalMode = false;
   private customServerOverride = '';
+  private wireDecoder = new WireSnapshotDecoder();
 
   constructor(private callbacks: NetCallbacks) {}
 
@@ -374,10 +376,15 @@ export class GameClientNet {
         this.callbacks.onRoomUpdated?.(msg.room);
         break;
       case 'game_started':
-        this.callbacks.onGameStarted?.(msg.playerId, msg.map, msg.snapshot);
+        this.wireDecoder.reset();
+        this.callbacks.onGameStarted?.(
+          msg.playerId,
+          msg.map,
+          this.wireDecoder.seedFromFull(msg.snapshot),
+        );
         break;
       case 'game_snapshot':
-        this.callbacks.onSnapshot?.(msg.snapshot);
+        this.callbacks.onSnapshot?.(this.wireDecoder.decode(msg.snapshot));
         break;
       case 'chat_message':
         this.callbacks.onChat?.(msg.senderName, msg.senderColor, msg.text, msg.time);

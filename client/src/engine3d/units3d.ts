@@ -370,9 +370,12 @@ export class Units3DManager {
       const hitAge = u.lastHitTime !== undefined ? simTime - u.lastHitTime : 99;
       const hitFlinch = hitAge >= 0 && hitAge < 0.18 ? Math.sin((hitAge / 0.18) * Math.PI) : 0;
 
-      // Idle units update subtle ambient breathing at 15 Hz -> skips 75% of idle bone & GPU boneTexture uploads!
+      // Idle units update ambient breathing at 15 Hz; in massive 90+ unit extreme battles, stagger
+      // active limb choreography cleanly at 30 Hz while keeping full 60 Hz movement & yaw interpolation!
       const isActivePose = isMoving || isWorking || isAttacking || hitFlinch > 0 || isWater;
-      const runPoseThisFrame = isActivePose || ((this.syncFrame + u.id) & 3) === 0;
+      const runPoseThisFrame = isActivePose
+        ? units.length <= 90 || ((this.syncFrame + u.id) & 1) === 0
+        : ((this.syncFrame + u.id) & 3) === 0;
 
       // Spawn gleaming 3D steel sword-arc slash mesh once per melee strike!
       if (
