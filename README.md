@@ -1,6 +1,6 @@
 # Sāmrājya: Empires of Medieval India (c. 750-1700 CE)
 
-### ▶ [Play Now in Your Browser (Zero Install!)](https://samrajya-wine.vercel.app) · [GitHub Pages Mirror](https://sivavayu.github.io/samrajya/)
+### ▶ [Play Now in Your Browser (Zero Install!)](https://samrajya-wine.vercel.app) · [GitHub Pages Mirror](https://neonopus.github.io/samrajya/)
 
 > *10 Quest Campaigns (5 guided learning missions + 5 veteran master campaigns), Solo Skirmish, 4 Historical Conquest Battles, and the Historical Codex run 100% client-side in your browser via WebGL2 3D with instant load times. Live online multiplayer with friends runs straight in the browser too via the free cloud server bridge (no downloads or installs required).*
 
@@ -118,7 +118,7 @@ Want to host your own copy for free? Players on your site never need to install 
    - **GitHub Pages:** Enable **Settings → Pages → Source: GitHub Actions** on your fork. `.github/workflows/deploy-pages.yml` automatically builds and publishes the browser client.
 2. **Free Online Multiplayer Server on Render ($0/month, 1-click Blueprint):**
    - Click below (or connect your repo on [render.com](https://render.com) as a Blueprint using `render.yaml` & `Dockerfile`):
-   - [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/sivavayu/samrajya)
+   - [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/neonOpus/samrajya)
    - Render hosts the live WebSocket multiplayer server at `https://samrajya-multiplayer.onrender.com`.
 3. **Automatic Seamless Bridge:**
    - The GitHub Pages site connects directly to `https://samrajya-multiplayer.onrender.com` automatically, wakes the free server when someone opens the Multiplayer tab, and creates one-click `?room=ABCD` browser invite links.
