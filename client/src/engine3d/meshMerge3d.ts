@@ -158,7 +158,7 @@ export function mergeStaticMeshesByMaterial(
 }
 
 export const MAX_ATLAS_BONES = 24;
-export const MAX_ATLAS_UNITS = 512;
+export const MAX_ATLAS_UNITS = 2048;
 const INITIAL_ATLAS_UNITS = 64;
 const ATLAS_TEX_W = MAX_ATLAS_BONES * 4;
 

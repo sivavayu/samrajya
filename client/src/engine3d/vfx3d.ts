@@ -6,10 +6,10 @@ import type { PbrTextureLibrary } from './pbrTextures';
 import type { Terrain3D } from './terrain3d';
 
 const MAX_POOL_PARTICLES = 180;
-const MAX_CORPSES_PER_POOL = 160;
-const MAX_BLOOD_POOLS = 180;
-const MAX_PROJ_POOL = 220;
-const MAX_FX_POOL = 160;
+const MAX_CORPSES_PER_POOL = 200;
+const MAX_BLOOD_POOLS = 200;
+const MAX_PROJ_POOL = 360;
+const MAX_FX_POOL = 180;
 const MAX_SLASH_ARCS = 32;
 
 const PARTICLE_VERT_GLSL = `
@@ -189,6 +189,9 @@ export class Vfx3DManager {
   private addPoints: THREE.Points;
 
   private readonly tmpColor = new THREE.Color();
+  private readonly frustum = new THREE.Frustum();
+  private readonly projScreenMat = new THREE.Matrix4();
+  private readonly cullSphere = new THREE.Sphere();
 
   // Shared GPU InstancedMesh pools (ZERO runtime Mesh/Material creation!)
   private corpseMat: THREE.MeshStandardMaterial;
@@ -789,7 +792,14 @@ export class Vfx3DManager {
     map: MapGrid,
     simTime: number,
     dtSec: number,
+    camera?: THREE.PerspectiveCamera,
   ): void {
+    let useFrustum = false;
+    if (camera) {
+      this.projScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this.frustum.setFromProjectionMatrix(this.projScreenMat);
+      useFrustum = true;
+    }
     // 1. Update live volumetric 3D particles & pack into 2 GPU Points draw calls (ZERO GC!)
     let normCount = 0;
     let addCount = 0;
@@ -899,6 +909,11 @@ export class Vfx3DManager {
 
     for (let i = 0; i < projectiles.length; i++) {
       const pr = projectiles[i];
+      if (useFrustum) {
+        this.cullSphere.center.set(pr.x, 1.5, pr.y);
+        this.cullSphere.radius = 3.5;
+        if (!this.frustum.intersectsSphere(this.cullSphere)) continue;
+      }
       const isBall = pr.kind === 'cannonball' || pr.kind === 'stone';
       const arcH = pr.kind === 'stone' ? 3.8 : pr.kind === 'baan_rocket' ? 2.1 : pr.kind === 'arrow' ? 1.5 : 0.45;
       const baseH = terrain3d.sampleHeight(pr.x, pr.y);
@@ -1003,6 +1018,11 @@ export class Vfx3DManager {
       const k = fx.kind;
       if (k === 'resource_dropoff' || k === 'chauth_gold' || k === 'blood_splat' || k === 'slash') {
         continue;
+      }
+      if (useFrustum) {
+        this.cullSphere.center.set(fx.x, 0.8, fx.y);
+        this.cullSphere.radius = Math.max(3.0, fx.radius * 2.0);
+        if (!this.frustum.intersectsSphere(this.cullSphere)) continue;
       }
       const t = age / fx.duration;
       const h = terrain3d.sampleHeight(fx.x, fx.y);

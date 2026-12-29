@@ -491,6 +491,12 @@ export class RoomManager {
           const h = room.humans.get(pid);
           if (h?.ws) this.send(h.ws, { type: 'game_snapshot', snapshot });
         },
+        onRawSnapshotBatch: (playerIds, serializedJson) => {
+          for (let i = 0; i < playerIds.length; i++) {
+            const h = room.humans.get(playerIds[i]);
+            if (h?.ws) this.sendRaw(h.ws, serializedJson);
+          }
+        },
         onGameEnded: () => {
           room.state.status = 'ended';
           this.broadcast(room, { type: 'room_updated', room: room.state });
@@ -540,6 +546,11 @@ export class RoomManager {
   private send(ws: WebSocket | null, message: ServerMessage): void {
     if (!ws || ws.readyState !== 1) return;
     ws.send(JSON.stringify(message));
+  }
+
+  private sendRaw(ws: WebSocket | null, serializedJson: string): void {
+    if (!ws || ws.readyState !== 1) return;
+    ws.send(serializedJson);
   }
 
   private broadcast(room: RoomInstance, message: ServerMessage): void {

@@ -90,6 +90,7 @@ export interface UnitRig3D {
   lastToolMask: number;
   atlasRow: number;
   bonesDirty: boolean;
+  batch?: UnitBatchPool;
   writeAtlasRow: (atlas: InstancedBoneAtlas, row: number) => void;
 }
 
@@ -127,11 +128,13 @@ export class Units3DManager {
 
   // Reusable per-frame scratch buffers (zero GC allocations!)
   private aliveIds = new Set<number>();
+  readonly visibleUnitIds = new Set<number>();
   private playerTierCache = new Map<number, 0 | 1 | 2>();
   private readonly frustum = new THREE.Frustum();
   private readonly projScreenMat = new THREE.Matrix4();
   private readonly cullSphere = new THREE.Sphere();
   private syncFrame = 0;
+  private lastVisibleCount = 0;
 
   constructor(private readonly pbr: PbrTextureLibrary) {
     for (const val of Object.values(this.meshes)) {
@@ -159,14 +162,14 @@ export class Units3DManager {
       depthWrite: false,
     });
 
-    this.ringPool = new THREE.InstancedMesh(this.ringGeom, this.ringMat, 256);
+    this.ringPool = new THREE.InstancedMesh(this.ringGeom, this.ringMat, 512);
     this.ringPool.visible = false;
     this.ringPool.frustumCulled = false;
     this.ringPool.matrixAutoUpdate = false;
     this.ringPool.updateMatrix();
     this.group.add(this.ringPool);
 
-    this.auraPool = new THREE.InstancedMesh(this.auraGeom, this.auraMat, 256);
+    this.auraPool = new THREE.InstancedMesh(this.auraGeom, this.auraMat, 512);
     this.auraPool.visible = false;
     this.auraPool.frustumCulled = false;
     this.auraPool.matrixAutoUpdate = false;
@@ -200,8 +203,12 @@ export class Units3DManager {
   ): void {
     const alive = this.aliveIds;
     alive.clear();
-    const lerpF = Math.min(1, dtSec * 16);
+    const visibleIds = this.visibleUnitIds;
+    visibleIds.clear();
+    const lerpF = Math.min(1, dtSec * 14);
     this.syncFrame++;
+    const poseStride = this.lastVisibleCount > 220 ? 4 : this.lastVisibleCount > 90 ? 2 : 1;
+    let curVisibleCount = 0;
 
     let useFrustum = false;
     if (camera) {
@@ -250,6 +257,27 @@ export class Units3DManager {
     for (let ui = 0; ui < units.length; ui++) {
       const u = units[ui];
       alive.add(u.id);
+
+      // Early fast frustum cull BEFORE rig creation, terrain height sampling, Math.sqrt & bone trig!
+      // Keeps 2,000-unit 8-player battles super fast & avoids allocating bone-atlas rows for off-screen armies!
+      let rig = this.rigs.get(u.id);
+      if (useFrustum) {
+        const cx = rig ? rig.x : u.x;
+        const cz = rig ? rig.z : u.y;
+        this.cullSphere.center.set(cx, 1.1, cz);
+        this.cullSphere.radius = 4.6;
+        if (!this.frustum.intersectsSphere(this.cullSphere)) {
+          if (rig) {
+            rig.x = u.x;
+            rig.z = u.y;
+          }
+          continue;
+        }
+      }
+
+      visibleIds.add(u.id);
+      curVisibleCount++;
+
       const def = UNITS[u.type];
       const owner = playersById.get(u.ownerId);
       const teamColor = u.ownerId === 0 ? '#dcd4be' : (owner?.color ?? '#e07a16');
@@ -262,13 +290,11 @@ export class Units3DManager {
             : '';
       const ownedFlag = u.ownerId > 0;
 
-      let rig = this.rigs.get(u.id);
       if (
         !rig ||
         rig.lastType !== u.type ||
         rig.lastTeamColor !== teamColor ||
         rig.lastTier !== upgradeTier ||
-        rig.lastCarry !== carryTag ||
         rig.lastOwned !== ownedFlag
       ) {
         const coatTag = def.branch === 'ashvarohi' ? `h${u.id & 3}` : '';
@@ -280,6 +306,13 @@ export class Units3DManager {
         if (rig) this.boneAtlas.freeRow(rig.atlasRow);
         rig = this.instantiateRig(u, teamColor, upgradeTier, carryTag, key, prevX, prevZ, prevYaw, prevWalk);
         this.rigs.set(u.id, rig);
+      } else if (rig.lastCarry !== carryTag) {
+        // Zero-allocation carry-bundle swap: villager keeps its live 20-bone skeleton & atlasRow, only switching GPU batch!
+        const coatTag = def.branch === 'ashvarohi' ? `h${u.id & 3}` : '';
+        const key = `${u.type}|${teamColor}|t${upgradeTier}|c${carryTag}|g${u.gender === 'female' ? 'f' : 'm'}|o${ownedFlag ? 1 : 0}${coatTag}`;
+        rig.key = key;
+        rig.lastCarry = carryTag;
+        rig.batch = this.ensureTemplateAndBatch(u, teamColor, upgradeTier, carryTag, key);
       }
 
       // Smooth 60 FPS position & shortest-arc yaw interpolation!
@@ -315,15 +348,6 @@ export class Units3DManager {
 
       const isWater = def.domain === 'water';
       const groundY = isWater ? WATER_Y : Math.max(WATER_Y - 0.16, terrain3d.sampleHeight(rig.x, rig.z));
-
-      // World-space frustum culling: off-screen units skip all 60 FPS limb trig, VFX & GPU instancing!
-      if (useFrustum) {
-        this.cullSphere.center.set(rig.x, groundY + 0.85, rig.z);
-        this.cullSphere.radius = def.branch === 'gajabala' || isWater ? 3.8 : 2.8;
-        if (!this.frustum.intersectsSphere(this.cullSphere)) {
-          continue;
-        }
-      }
 
       if (frameMoved > 0.014) {
         const dustInterval =
@@ -370,11 +394,11 @@ export class Units3DManager {
       const hitAge = u.lastHitTime !== undefined ? simTime - u.lastHitTime : 99;
       const hitFlinch = hitAge >= 0 && hitAge < 0.18 ? Math.sin((hitAge / 0.18) * Math.PI) : 0;
 
-      // Idle units update ambient breathing at 15 Hz; in massive 90+ unit extreme battles, stagger
-      // active limb choreography cleanly at 30 Hz while keeping full 60 Hz movement & yaw interpolation!
+      // Idle units update ambient breathing at 15 Hz; in massive 90-240+ visible-unit battles, stagger
+      // active limb choreography cleanly at 30 Hz / 20 Hz while keeping full 60 Hz movement & yaw interpolation!
       const isActivePose = isMoving || isWorking || isAttacking || hitFlinch > 0 || isWater;
       const runPoseThisFrame = isActivePose
-        ? units.length <= 90 || ((this.syncFrame + u.id) & 1) === 0
+        ? poseStride === 1 || (this.syncFrame + u.id) % poseStride === 0
         : ((this.syncFrame + u.id) & 3) === 0;
 
       // Spawn gleaming 3D steel sword-arc slash mesh once per melee strike!
@@ -892,8 +916,8 @@ export class Units3DManager {
         rig.writeAtlasRow(this.boneAtlas, rig.atlasRow);
       }
 
-      // Pack this visible unit directly into its template's typed Float32Array GPU batch!
-      const batch = this.batches.get(rig.key);
+      // Pack this visible unit directly into its cached template GPU batch (ZERO string Map lookup per frame!)
+      const batch = rig.batch ?? this.batches.get(rig.key);
       if (batch) {
         const idx = batch.count;
         if (idx >= batch.capacity) {
@@ -931,7 +955,7 @@ export class Units3DManager {
       const sel = selectedIds.has(u.id);
       const hov = hoveredId === u.id;
       const atkH = attackTargetIds.has(u.id);
-      if ((sel || hov || atkH) && ringCount < 256) {
+      if ((sel || hov || atkH) && ringCount < 512) {
         const sc = Math.max(0.38, def.radius * 1.48);
         _ringDummy.position.set(rig.x, groundY + 0.04, rig.z);
         _ringDummy.rotation.set(0, 0, 0);
@@ -943,7 +967,7 @@ export class Units3DManager {
         ringCount++;
       }
 
-      if (u.abilityActiveUntil > simTime && auraCount < 256) {
+      if (u.abilityActiveUntil > simTime && auraCount < 512) {
         const pulse = 0.92 + Math.sin(animTime * 9) * 0.1;
         const sc = def.radius * 1.6 * pulse;
         _ringDummy.position.set(rig.x, groundY + 0.05, rig.z);
@@ -964,6 +988,8 @@ export class Units3DManager {
         auraCount++;
       }
     }
+
+    this.lastVisibleCount = curVisibleCount;
 
     // Free bone-atlas slots for despawned/dead units
     for (const [id, rig] of this.rigs) {
@@ -1086,20 +1112,16 @@ export class Units3DManager {
    * Builds & bakes the procedural hierarchy ONLY ONCE per unique `key`, sharing all
    * merged BufferGeometries & inverse bind matrices across every identical unit!
    */
-  private instantiateRig(
+  private ensureTemplateAndBatch(
     u: UnitState,
     teamColor: string,
     upgradeTier: 0 | 1 | 2,
     carryTag: string,
     key: string,
-    x: number,
-    z: number,
-    displayYaw: number,
-    walkCycle: number,
-  ): UnitRig3D {
+  ): UnitBatchPool {
     let tmpl = this.rigTemplates.get(key);
     if (!tmpl) {
-      const proto = this.buildRig(u, teamColor, upgradeTier, carryTag, key, x, z, displayYaw, walkCycle);
+      const proto = this.buildRig(u, teamColor, upgradeTier, carryTag, key, u.x, u.y, 0, 0);
       const namedPivots = new Map<THREE.Object3D, string>();
       const forceInclude = new Set<THREE.Object3D>();
       const reg = (obj: THREE.Object3D | undefined, name: string, forced = false) => {
@@ -1153,15 +1175,29 @@ export class Units3DManager {
       );
       this.rigTemplates.set(key, tmpl);
 
-      // Dispose temporary non-library procedural primitives from proto
       proto.bodyGroup.traverse((obj) => {
         if (obj instanceof THREE.Mesh && !this.libGeomSet.has(obj.geometry)) {
           obj.geometry.dispose();
         }
       });
     }
-
     this.ensureBatchPool(key, tmpl);
+    return this.batches.get(key)!;
+  }
+
+  private instantiateRig(
+    u: UnitState,
+    teamColor: string,
+    upgradeTier: 0 | 1 | 2,
+    carryTag: string,
+    key: string,
+    x: number,
+    z: number,
+    displayYaw: number,
+    walkCycle: number,
+  ): UnitRig3D {
+    const batch = this.ensureTemplateAndBatch(u, teamColor, upgradeTier, carryTag, key);
+    const tmpl = this.rigTemplates.get(key)!;
     const root = new THREE.Group();
     const bodyGroup = new THREE.Group();
     root.add(bodyGroup);
@@ -1254,6 +1290,7 @@ export class Units3DManager {
       lastToolMask: 0,
       atlasRow,
       bonesDirty: true,
+      batch,
       writeAtlasRow,
     };
   }

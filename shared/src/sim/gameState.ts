@@ -45,7 +45,7 @@ import { NavigationGrid, SpatialHash, UnitSpatialGrid, type FlowField } from './
 
 export const SIM_TICK_HZ = 20;
 export const SIM_DT = 1 / SIM_TICK_HZ;
-const MAX_POP_CAP = 200;
+const MAX_POP_CAP = 250;
 
 const TECH_BIT: Record<TechId, number> = {
   wootz_steel_1: 1 << 0,
@@ -174,6 +174,8 @@ export class GameSimulation {
   private tmpFlank: { x: number; y: number; id?: number } = { x: 0, y: 0 };
   private resourceVersion = 1;
   private cachedExploredRes = new Map<number, { fogVer: number; resVer: number; resMapSize: number; list: ResourceNode[] }>();
+  private cachedTeamUnitsTick = -1;
+  private cachedTeamUnits = new Map<number, { fogVer: number; unitMapSize: number; list: UnitState[] }>();
   private repathsThisTick = 0;
   private sepForceUntilTick = 4;
   private unitNav = new Map<number, UnitNavMeta>();
@@ -505,7 +507,34 @@ export class GameSimulation {
   }
 
   private addEffect(partial: Omit<VisualEffect, 'id' | 'createdAt'>): void {
-    this.effects.push({
+    const fxs = this.effects;
+    // O(1) bounded battle VFX cap in 1,000-2,000 unit mega-wars so sim, network & 3D stay buttery smooth!
+    const k = partial.kind;
+    if (fxs.length >= 140) {
+      if (
+        k !== 'era_up' &&
+        k !== 'ping' &&
+        k !== 'sheep_convert' &&
+        k !== 'explosion' &&
+        k !== 'baan_fire' &&
+        k !== 'unit_death'
+      ) {
+        return;
+      }
+      if (fxs.length >= 180) {
+        // Evict oldest non-critical slot in O(1) via swap-pop (or head overwrite) when extreme carnage hits 180!
+        if (k === 'unit_death') {
+          for (let i = 0; i < 32 && i < fxs.length; i++) {
+            if (fxs[i].kind === 'unit_death') {
+              fxs[i] = { id: this.nextEventId++, createdAt: this.timeSec, ...partial };
+              return;
+            }
+          }
+          return;
+        }
+      }
+    }
+    fxs.push({
       id: this.nextEventId++,
       createdAt: this.timeSec,
       ...partial,
@@ -5756,29 +5785,50 @@ export class GameSimulation {
     const fogBytes = !revealAll ? this.fog.ensureTeam(viewerTeam) : null;
     const teamArr = this.playerTeamArr;
 
-    const unitsOut: UnitState[] = [];
-    const uSource = this.activeUnitsBuf.length > 0 ? this.activeUnitsBuf : Array.from(this.units.values());
-    for (let i = 0, len = uSource.length; i < len; i++) {
-      const u = uSource[i];
-      if (u.hp <= 0 || u.garrisonedInBuildingId !== undefined) continue;
-      const allied = viewerId > 0 && u.ownerId > 0 && teamArr[u.ownerId] === viewerTeam;
-      let visible = revealAll || allied;
-      if (!visible && fogBytes) {
-        let tx = Math.floor(u.x);
-        let ty = Math.floor(u.y);
-        if (tx < 0) tx = 0; else if (tx >= mapW) tx = mapW - 1;
-        if (ty < 0) ty = 0; else if (ty >= mapH) ty = mapH - 1;
-        visible = fogBytes[ty * mapW + tx] === 2;
-      }
-      if (visible) {
-        // Only clone unit if enemy is actively carrying resources (zero GC on 98% of units!)
-        const hideCarry = viewerId > 0 && !allied && (u.carryAmount > 0 || u.carryType !== undefined);
-        if (hideCarry) {
-          unitsOut.push({ ...u, path: [], carryAmount: 0, carryType: undefined });
-        } else {
-          unitsOut.push(u);
+    // Per-tick team-shared visible units list (cuts 8-player snapshot unit filtering 4x, O(1) invalidated on fog/unit changes!)
+    if (this.cachedTeamUnitsTick !== this.tick) {
+      this.cachedTeamUnitsTick = this.tick;
+      this.cachedTeamUnits.clear();
+    }
+    const unitTeamKey = revealAll ? -1 : viewerTeam;
+    const uFogVer = revealAll ? 0 : this.fog.getTeamVersion(viewerTeam);
+    const cachedTU = this.cachedTeamUnits.get(unitTeamKey);
+    let unitsOut: UnitState[];
+    if (cachedTU && cachedTU.fogVer === uFogVer && cachedTU.unitMapSize === this.units.size) {
+      unitsOut = cachedTU.list;
+    } else {
+      unitsOut = [];
+      const uSource =
+        this.activeUnitsBuf.length === this.units.size
+          ? this.activeUnitsBuf
+          : Array.from(this.units.values());
+      for (let i = 0, len = uSource.length; i < len; i++) {
+        const u = uSource[i];
+        if (u.hp <= 0 || u.garrisonedInBuildingId !== undefined) continue;
+        const allied = !revealAll && u.ownerId > 0 && teamArr[u.ownerId] === viewerTeam;
+        let visible = revealAll || allied;
+        if (!visible && fogBytes) {
+          let tx = Math.floor(u.x);
+          let ty = Math.floor(u.y);
+          if (tx < 0) tx = 0; else if (tx >= mapW) tx = mapW - 1;
+          if (ty < 0) ty = 0; else if (ty >= mapH) ty = mapH - 1;
+          visible = fogBytes[ty * mapW + tx] === 2;
+        }
+        if (visible) {
+          // Only clone unit if enemy is actively carrying resources (zero GC on 98% of units!)
+          const hideCarry = !revealAll && !allied && (u.carryAmount > 0 || u.carryType !== undefined);
+          if (hideCarry) {
+            unitsOut.push({ ...u, path: [], carryAmount: 0, carryType: undefined });
+          } else {
+            unitsOut.push(u);
+          }
         }
       }
+      this.cachedTeamUnits.set(unitTeamKey, {
+        fogVer: uFogVer,
+        unitMapSize: this.units.size,
+        list: unitsOut,
+      });
     }
 
     const buildingsOut: BuildingState[] = [];
@@ -5797,7 +5847,7 @@ export class GameSimulation {
       }
       if (explored) {
         if (
-          (!viewer || b.ownerId === viewerId) &&
+          (!viewer || b.ownerId === viewerId || teamArr[b.ownerId] === viewerTeam) &&
           b.garrisonedUnitIds &&
           b.garrisonedUnitIds.length > 0
         ) {
@@ -5857,12 +5907,13 @@ export class GameSimulation {
     }
 
     // Never expose enemy resource dropoff numbers (+12 Anna / Wood) or enemy Chauth popups!
+    // Teammate dropoffs carry ownerId and client strictly filters `fx.ownerId === viewerPlayerId`.
     let filteredEffects = this.effects;
-    if (viewerId > 0) {
+    if (viewerId > 0 && !revealAll) {
       let needsFilter = false;
       for (let i = 0; i < this.effects.length; i++) {
         const oid = this.effects[i].ownerId;
-        if (oid !== undefined && oid !== viewerId) {
+        if (oid !== undefined && teamArr[oid] !== viewerTeam) {
           needsFilter = true;
           break;
         }
@@ -5871,7 +5922,7 @@ export class GameSimulation {
         filteredEffects = [];
         for (let i = 0; i < this.effects.length; i++) {
           const fx = this.effects[i];
-          if (fx.ownerId === undefined || fx.ownerId === viewerId) {
+          if (fx.ownerId === undefined || teamArr[fx.ownerId] === viewerTeam) {
             filteredEffects.push(fx);
           }
         }
@@ -5881,7 +5932,7 @@ export class GameSimulation {
     const filteredEvents =
       eventsForTick.length === 0
         ? eventsForTick
-        : eventsForTick.filter((ev) => !ev.playerId || revealAll || ev.playerId === viewerId);
+        : eventsForTick.filter((ev) => !ev.playerId || revealAll || teamArr[ev.playerId] === viewerTeam);
 
     return {
       tick: this.tick,

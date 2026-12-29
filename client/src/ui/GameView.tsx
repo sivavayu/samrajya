@@ -159,6 +159,7 @@ export const GameView: React.FC<GameViewProps> = ({
     for (const ev of snapshot.events) {
       if (ev.id <= lastEventIdRef.current) continue;
       lastEventIdRef.current = ev.id;
+      if (ev.playerId !== undefined && ev.playerId !== playerId) continue;
       if (ev.sfx) {
         let pan = 0;
         if (ev.x !== undefined && ev.y !== undefined) {

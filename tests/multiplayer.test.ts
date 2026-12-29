@@ -256,10 +256,81 @@ describe('Authoritative WebSocket Multiplayer, Room Sync & Reconnects', () => {
     expect(decodedMut?.chopHits).toBe(2);
     expect(dec2.resources.find((r) => r.id === rDel.id)).toBeUndefined();
 
-    // Verify massive wire compression (>5x smaller than raw GameSnapshot JSON even before deflate!)
+    // Verify massive wire compression (>8x smaller than raw GameSnapshot JSON even before deflate!)
+    // AND verify stateful unit/building/effect/player deltas omit unchanged entities!
+    expect(wire2.uf).toBeUndefined();
+    expect(wire2.bf).toBeUndefined();
+    expect(wire2.ef).toBeUndefined();
     const rawSize = JSON.stringify(full2).length;
     const wireSize = JSON.stringify(wire2).length;
-    expect(rawSize / wireSize).toBeGreaterThan(5);
+    expect(rawSize / wireSize).toBeGreaterThan(8);
+  });
+
+  it('handles 8 live WebSocket players with 1,200+ simultaneous fighting & working units cleanly', async () => {
+    srv = createSamrajyaServer(0, '127.0.0.1');
+    const port = await srv.start();
+
+    const clients = await Promise.all(Array.from({ length: 8 }, () => connectClient(port)));
+    for (const c of clients) openSockets.push(c.ws);
+
+    clients[0].send({ type: 'create_room', playerName: 'Host_P1' });
+    const hostJoined = await clients[0].waitFor('room_joined');
+    const code = hostJoined.roomCode;
+
+    clients[0].send({ type: 'update_slot', slotId: 1, action: 'remove_ai' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    for (let i = 1; i < 8; i++) {
+      clients[i].send({ type: 'join_room', roomCode: code, playerName: `Player_${i + 1}` });
+      await clients[i].waitFor('room_joined');
+    }
+
+    const civs = ['chola', 'mughal', 'rajput', 'maratha', 'vijayanagara', 'sultanate', 'kakatiya', 'chola'] as const;
+    for (let i = 0; i < 8; i++) {
+      clients[i].send({ type: 'update_slot', slotId: i, civ: civs[i], team: (i % 2) + 1, ready: true });
+    }
+    await new Promise((r) => setTimeout(r, 60));
+
+    clients[0].send({ type: 'start_game' });
+    const starts = await Promise.all(clients.map((c) => c.waitFor('game_started')));
+    const decoders = starts.map((s) => {
+      const dec = new WireSnapshotDecoder();
+      dec.seedFromFull(s.snapshot);
+      return dec;
+    });
+
+    // Spawn 150 units per player = 1,200 active units (50 villagers + 100 army per player)!
+    const room = (srv.rooms as unknown as { rooms: Map<string, { loop: { sim: GameSimulation } }> }).rooms.get(code)!;
+    const sim = room.loop.sim;
+    const cx = sim.map.width / 2;
+    const cy = sim.map.height / 2;
+    for (let pid = 1; pid <= 8; pid++) {
+      const ids: number[] = [];
+      const sideX = pid % 2 === 1 ? cx - 9 : cx + 4;
+      const sideY = pid <= 4 ? cy - 7 : cy + 3;
+      for (let k = 0; k < 100; k++) {
+        const uType = k % 4 === 0 ? 'war_elephant' : k % 4 === 1 ? 'cannon' : k % 4 === 2 ? 'lancer' : 'khandayat';
+        const u = sim.createUnit(pid, uType, sideX + (k % 10) * 0.6, sideY + Math.floor(k / 10) * 0.7);
+        ids.push(u.id);
+      }
+      for (let k = 0; k < 50; k++) {
+        sim.createUnit(pid, 'villager', 6 + (pid * 5) % 40, 6 + (k % 10) * 0.6);
+      }
+      sim.applyCommand(pid, { type: 'move', unitIds: ids, x: cx, y: cy, attackMove: true });
+    }
+    expect(sim.units.size).toBeGreaterThanOrEqual(1200);
+
+    // Wait for all 8 clients to receive & decode stateful delta snapshots at tick >= 6
+    const snaps = await Promise.all(
+      clients.map((c) => c.waitFor('game_snapshot', (m) => m.snapshot.tick >= 6, 6000)),
+    );
+    for (let i = 0; i < 8; i++) {
+      expect(isWireSnapshot(snaps[i].snapshot)).toBe(true);
+      const decoded = decoders[i].decode(snaps[i].snapshot);
+      expect(decoded.tick).toBeGreaterThanOrEqual(6);
+      expect(decoded.players.length).toBe(8);
+      expect(decoded.units.length).toBeGreaterThan(100);
+    }
   });
 
   it('syncs 4 live WebSocket players in a 240-unit extreme battle smoothly with compact wire snapshots', async () => {

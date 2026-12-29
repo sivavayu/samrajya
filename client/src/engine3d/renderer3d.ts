@@ -334,7 +334,15 @@ export class Renderer3D {
       this.cam3d.camera,
     );
     const t5 = benchOn ? performance.now() : 0;
-    this.vfx.syncProjectilesAndEffects(snapshot.projectiles, snapshot.effects, this.terrain, map, snapshot.timeSec, dtSec);
+    this.vfx.syncProjectilesAndEffects(
+      snapshot.projectiles,
+      snapshot.effects,
+      this.terrain,
+      map,
+      snapshot.timeSec,
+      dtSec,
+      this.cam3d.camera,
+    );
     const t6 = benchOn ? performance.now() : 0;
     this.fog.update(this.lastFog, dtSec);
     const t7 = benchOn ? performance.now() : 0;
@@ -515,12 +523,16 @@ export class Renderer3D {
     }
 
     // B. Selected Building Rally Flag & Baoli Irrigation Aura + Building Health/Build Progress Bars & Labels!
-    for (const b of snapshot.buildings) {
+    for (let bi = 0; bi < snapshot.buildings.length; bi++) {
+      const b = snapshot.buildings[bi];
+      const selected = overlay.selectedBuildingId === b.id;
+      const hovered = overlay.hoveredBuildingId === b.id;
+      const needsBar = selected || hovered || !b.built || b.hp < b.maxHp;
+      const needsLabel = selected || b.isKeyObjective || b.type === 'wonder' || b.garrisonedCount > 0 || b.townBellActive;
+      if (!needsBar && !needsLabel) continue;
       const cx = b.tileX + b.size * 0.5;
       const cz = b.tileY + b.size * 0.5;
       const baseH = b.type === 'bandar' ? WATER_Y : this.terrain.sampleHeight(cx, cz);
-      const selected = overlay.selectedBuildingId === b.id;
-      const hovered = overlay.hoveredBuildingId === b.id;
 
       if (selected && b.ownerId === viewerPlayerId && BUILDINGS[b.type].trains) {
         const p0 = this.cam3d.projectWorldToScreen(cx, cz, baseH + 0.2, cam);
@@ -613,17 +625,26 @@ export class Renderer3D {
       }
     }
 
-    // D. Unit Health Bars, Kisan Carry Readouts & Hero Nameplates!
-    for (const u of snapshot.units) {
+    // D. Unit Health Bars, Kisan Carry Readouts & Hero Nameplates (skip off-screen & cap unselected damaged clutter!)
+    const visUnits = this.units.visibleUnitIds;
+    let ambientBarsDrawn = 0;
+    for (let ui = 0; ui < snapshot.units.length; ui++) {
+      const u = snapshot.units[ui];
+      const sel = overlay.selectedUnitIds.has(u.id);
+      const hov = overlay.hoveredUnitId === u.id;
+      const isPriority = sel || hov || Boolean(u.isHero);
+      const showHp = isPriority || u.hp < u.maxHp;
+      if (!showHp || !visUnits.has(u.id)) continue;
+      if (!isPriority) {
+        if (ambientBarsDrawn >= 90) continue;
+        ambientBarsDrawn++;
+      }
+
       const rig = this.units.rigs.get(u.id);
       const ux = rig ? rig.x : u.x;
       const uz = rig ? rig.z : u.y;
       const def = UNITS[u.type];
       const baseH = def.domain === 'water' ? WATER_Y : this.terrain.sampleHeight(ux, uz);
-      const sel = overlay.selectedUnitIds.has(u.id);
-      const hov = overlay.hoveredUnitId === u.id;
-      const showHp = sel || hov || u.hp < u.maxHp || u.isHero;
-      if (!showHp) continue;
 
       const topOff = def.branch === 'gajabala' ? 2.15 : def.branch === 'ashvarohi' || u.type === 'zamburak' ? 1.55 : def.domain === 'water' ? 1.5 : 1.15;
       const sp = this.cam3d.projectWorldToScreen(ux, uz, baseH + topOff, cam);
@@ -684,16 +705,20 @@ export class Renderer3D {
     }
 
     // E. Floating Economy Drop-Off, Sheep Claim & Tactical Ability Popups (NEVER show enemy resource numbers!)
-    for (const fx of snapshot.effects) {
+    let popupsDrawn = 0;
+    for (let fi = 0; fi < snapshot.effects.length; fi++) {
+      const fx = snapshot.effects[fi];
       if (!fx.label || fx.kind === 'unit_death') continue;
       if (fx.ownerId !== undefined && fx.ownerId !== viewerPlayerId) continue;
       const age = snapshot.timeSec - fx.createdAt;
       if (age < 0 || age > fx.duration) continue;
+      if (popupsDrawn >= 16) break;
       const t = age / fx.duration;
       const h = this.terrain.sampleHeight(fx.x, fx.y);
       const yLift = fx.kind === 'ping' || fx.kind === 'era_up' ? 3.9 : 1.4;
       const sp = this.cam3d.projectWorldToScreen(fx.x, fx.y, h + yLift, cam);
-      if (!sp.visible) continue;
+      if (!sp.visible || sp.x < -80 || sp.x > cam.viewWidth + 80 || sp.y < -40 || sp.y > cam.viewHeight + 40) continue;
+      popupsDrawn++;
       ctx.save();
       ctx.globalAlpha = Math.max(0, 1 - t);
       ctx.font = fx.kind === 'resource_dropoff' ? '800 13px system-ui, sans-serif' : '800 14px Georgia, serif';
@@ -770,13 +795,13 @@ export class Renderer3D {
     buildProg?: number,
   ): void {
     const r = Math.max(0, Math.min(1, ratio));
-    ctx.save();
     ctx.fillStyle = 'rgba(12, 9, 6, 0.85)';
     ctx.fillRect(x - w * 0.5 - 1, y - 1, w + 2, 6);
     ctx.fillStyle = r > 0.5 ? '#5ae06c' : r > 0.25 ? '#f5b942' : '#f24c44';
     ctx.fillRect(x - w * 0.5, y, w * r, 4);
 
     if (buildProg !== undefined) {
+      ctx.save();
       const bp = Math.max(0, Math.min(1, buildProg));
       ctx.fillStyle = 'rgba(12, 9, 6, 0.85)';
       ctx.fillRect(x - w * 0.5 - 1, y + 6, w + 2, 5);
@@ -789,8 +814,8 @@ export class Renderer3D {
       ctx.strokeText(`${Math.round(bp * 100)}%`, x, y - 5);
       ctx.fillStyle = '#8ae6ff';
       ctx.fillText(`${Math.round(bp * 100)}%`, x, y - 5);
+      ctx.restore();
     }
-    ctx.restore();
   }
 
   private drawHoverTooltip(

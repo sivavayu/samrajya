@@ -76,6 +76,8 @@ export class Buildings3DManager {
   // Consolidated static mesh batch across ALL built buildings on the map (50-200 buildings -> ~6 draw calls!)
   private staticBuiltBatch = new THREE.Group();
   private staticBatchDirty = false;
+  private hasBuiltBatchOnce = false;
+  private lastStaticBatchRebuildAt = -99;
 
   constructor(private readonly pbr: PbrTextureLibrary) {
     this.group.add(this.staticBuiltBatch);
@@ -186,6 +188,14 @@ export class Buildings3DManager {
       if (b.built && b.type === 'baoli') baolis.push(b);
     }
 
+    // Precompute per-player tech flags ONCE per frame instead of 2x Array.includes per building!
+    const playerFlags = new Map<number, number>();
+    for (const [pid, owner] of playersById) {
+      const m = owner.techs.includes('shilpa_masonry') ? 1 : 0;
+      const e = owner.techs.includes('eri_hydraulics') ? 2 : 0;
+      playerFlags.set(pid, m | e);
+    }
+
     let useFrustum = false;
     if (camera) {
       this.projScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -200,8 +210,9 @@ export class Buildings3DManager {
       const civId: CivId = owner?.civ ?? 'chola';
       const teamColor = owner?.color ?? '#e07a16';
       const era: EraNumber = owner?.era ?? 1;
-      const hasMasonry = !!owner?.techs.includes('shilpa_masonry');
-      const hasEri = !!owner?.techs.includes('eri_hydraulics');
+      const pf = playerFlags.get(b.ownerId) ?? 0;
+      const hasMasonry = (pf & 1) !== 0;
+      const hasEri = (pf & 2) !== 0;
 
       const cx = b.tileX + b.size * 0.5;
       const cz = b.tileY + b.size * 0.5;
@@ -232,15 +243,10 @@ export class Buildings3DManager {
         inst = this.createBuilding3D(b, civId, teamColor, era, hasMasonry, isIrrigated, baseY, variantKey);
         this.instances.set(b.id, inst);
         if (b.built) {
-          // Built monuments render through consolidated `staticBuiltBatch` (~6 draw calls total for entire map!);
-          // only mount glow halos directly when present!
+          // Mount immediately so newly explored buildings appear on frame 0 with ZERO mergeGeometries hitch;
+          // they are then cleanly consolidated into `staticBuiltBatch` on the next debounced pass!
           inst.root.updateMatrixWorld(true);
-          if (inst.glowHalos.length > 0) {
-            inst.monumentGroup.traverse((o) => {
-              if (o instanceof THREE.Mesh && !o.userData.isGlowHalo) o.visible = false;
-            });
-            this.group.add(inst.root);
-          }
+          this.group.add(inst.root);
           this.staticBatchDirty = true;
         } else {
           this.group.add(inst.root);
@@ -301,8 +307,13 @@ export class Buildings3DManager {
       }
     }
 
-    if (this.staticBatchDirty) {
+    if (
+      this.staticBatchDirty &&
+      (!this.hasBuiltBatchOnce || animTime - this.lastStaticBatchRebuildAt >= 1.5)
+    ) {
       this.staticBatchDirty = false;
+      this.hasBuiltBatchOnce = true;
+      this.lastStaticBatchRebuildAt = animTime;
       this.rebuildStaticBuiltBatch();
     }
 
@@ -1616,6 +1627,14 @@ export class Buildings3DManager {
         g.applyMatrix4(obj.matrixWorld);
         bucket.geoms.push(g);
       });
+      // Once absorbed into consolidated staticBuiltBatch, detach individual monument meshes!
+      if (inst.glowHalos.length > 0) {
+        inst.monumentGroup.traverse((o) => {
+          if (o instanceof THREE.Mesh && !o.userData.isGlowHalo) o.visible = false;
+        });
+      } else if (inst.root.parent === this.group) {
+        this.group.remove(inst.root);
+      }
     }
 
     for (const bucket of buckets.values()) {

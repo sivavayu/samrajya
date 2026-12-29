@@ -1,5 +1,7 @@
 import {
   AIController,
+  clearWireTickSharedCache,
+  createWireTickSharedCache,
   GameSimulation,
   SIM_TICK_HZ,
   WirePlayerEncoder,
@@ -7,20 +9,22 @@ import {
   type GameEvent,
   type GameSnapshot,
   type MatchConfig,
-  type WireFogRle,
   type WireGameSnapshot,
-  type WireUnitTuple,
 } from '@samrajya/shared';
 
 export interface BroadcastCallbacks {
   onSnapshot: (playerId: number, snapshot: GameSnapshot | WireGameSnapshot) => void;
+  /** Optional zero-duplicate pre-serialized broadcast path shared by all teammates on the same team! */
+  onRawSnapshotBatch?: (playerIds: number[], serializedJson: string) => void;
   onGameEnded: (winnerTeam: number) => void;
 }
 
 /**
  * Authoritative 20 Hz simulation loop for a multiplayer room.
- * Runs deterministic sim at 20 Hz and pushes delta-compressed wire snapshots to clients
- * (RLE Fog of War, delta resources, compact unit/effect tuples, team-shared fog encoding).
+ * - Runs deterministic simulation & command execution at full 20 Hz (50 ms latency).
+ * - Uses team-shared stateful delta wire encoders + single `JSON.stringify` per team
+ *   (cuts 8-player 4v4 snapshot/encode/stringify CPU by 4x!).
+ * - Adapts broadcast cadence cleanly in 600+ unit mega-battles (10 Hz -> 6.7 Hz) with 60 FPS client lerp.
  */
 export class AuthoritativeGameLoop {
   readonly sim: GameSimulation;
@@ -28,9 +32,9 @@ export class AuthoritativeGameLoop {
   private interval: NodeJS.Timeout | null = null;
   private bufferedEvents: GameEvent[] = [];
   private endedNotified = false;
-  private wireEncoders = new Map<number, WirePlayerEncoder>();
-  private teamFogCache = new Map<number, WireFogRle>();
-  private sharedPublicUnitCache = new Map<number, WireUnitTuple>();
+  private teamEncoders = new Map<number, WirePlayerEncoder>();
+  private sharedCache = createWireTickSharedCache();
+  private teamHumansBuf = new Map<number, number[]>();
 
   constructor(
     config: MatchConfig,
@@ -58,7 +62,8 @@ export class AuthoritativeGameLoop {
   }
 
   resetPlayerWireEncoder(playerId: number): void {
-    const enc = this.wireEncoders.get(playerId);
+    const team = this.sim.players.get(playerId)?.team ?? playerId;
+    const enc = this.teamEncoders.get(team);
     if (enc) enc.reset();
   }
 
@@ -67,11 +72,11 @@ export class AuthoritativeGameLoop {
     return this.sim.getSnapshot(playerId, []);
   }
 
-  private getEncoder(playerId: number): WirePlayerEncoder {
-    let enc = this.wireEncoders.get(playerId);
+  private getTeamEncoder(team: number): WirePlayerEncoder {
+    let enc = this.teamEncoders.get(team);
     if (!enc) {
       enc = new WirePlayerEncoder();
-      this.wireEncoders.set(playerId, enc);
+      this.teamEncoders.set(team, enc);
     }
     return enc;
   }
@@ -85,29 +90,50 @@ export class AuthoritativeGameLoop {
       this.bufferedEvents.push(...newEvents);
     }
 
-    // Broadcast compact delta snapshots at 10 Hz (every 2 sim ticks) or immediately on victory
-    const shouldBroadcast = this.sim.tick % 2 === 0 || this.sim.winnerTeam !== null;
+    // 10 Hz broadcast in standard matches; smooth 6.67 Hz (every 3 sim ticks) in 600+ unit 6-8 player mega-battles!
+    const broadcastEvery = this.sim.units.size > 600 ? 3 : 2;
+    const shouldBroadcast = this.sim.tick % broadcastEvery === 0 || this.sim.winnerTeam !== null;
     if (shouldBroadcast) {
-      const includeFog = this.sim.tick % 4 === 0 || this.sim.winnerTeam !== null;
+      const fogEvery = this.sim.units.size > 600 ? 6 : 4;
+      const includeFog = this.sim.tick % fogEvery === 0 || this.sim.winnerTeam !== null;
       const events = this.bufferedEvents;
       this.bufferedEvents = [];
-      this.teamFogCache.clear();
-      this.sharedPublicUnitCache.clear();
+      clearWireTickSharedCache(this.sharedCache);
 
+      // Group connected humans by team so all teammates share ONE getSnapshot, ONE encode, and ONE JSON.stringify!
+      for (const arr of this.teamHumansBuf.values()) arr.length = 0;
       const humans = this.getConnectedHumanPlayerIds();
       for (let i = 0; i < humans.length; i++) {
-        const playerId = humans[i];
-        const snap = this.sim.getSnapshot(playerId, events);
-        const viewerTeam = this.sim.players.get(playerId)?.team;
-        const wireSnap = this.getEncoder(playerId).encode(
+        const pid = humans[i];
+        const team = this.sim.players.get(pid)?.team ?? pid;
+        let group = this.teamHumansBuf.get(team);
+        if (!group) {
+          group = [];
+          this.teamHumansBuf.set(team, group);
+        }
+        group.push(pid);
+      }
+
+      for (const [team, members] of this.teamHumansBuf) {
+        if (members.length === 0) continue;
+        const repPlayerId = members[0];
+        const snap = this.sim.getSnapshot(repPlayerId, events);
+        const wireSnap = this.getTeamEncoder(team).encode(
           snap,
-          playerId,
+          repPlayerId,
           includeFog,
-          this.teamFogCache,
-          viewerTeam,
-          this.sharedPublicUnitCache,
+          this.sharedCache,
+          team,
+          members.length > 1,
         );
-        this.callbacks.onSnapshot(playerId, wireSnap);
+        if (this.callbacks.onRawSnapshotBatch) {
+          const rawJson = JSON.stringify({ type: 'game_snapshot', snapshot: wireSnap });
+          this.callbacks.onRawSnapshotBatch(members, rawJson);
+        } else {
+          for (let k = 0; k < members.length; k++) {
+            this.callbacks.onSnapshot(members[k], wireSnap);
+          }
+        }
       }
     }
 

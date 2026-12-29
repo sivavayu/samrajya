@@ -64,6 +64,7 @@ export class Props3DManager {
   private staticGroup = new THREE.Group();
   private buckets = new Map<string, StaticBatchBucket>();
   private lastStaticSig = '';
+  private lastStaticRebuildAt = -99;
   private windUniform = { value: 0 };
 
   private barkMat: THREE.MeshLambertMaterial;
@@ -470,10 +471,25 @@ export class Props3DManager {
         }
       }
 
+      // Only promote actively FALLING trees out of static InstancedMesh when inside camera view!
+      // Standing chopped trees emit wood chips & tumbling green leaves without thrashing the 600-tree static batch!
+      let promoteDynamic = false;
+      if (rk === 'teak_forest' && isFalling) {
+        let inView = true;
+        if (useFrustum) {
+          this.cullSphere.center.set(r.x, 1.4, r.y);
+          this.cullSphere.radius = 4.6;
+          inView = this.frustum.intersectsSphere(this.cullSphere);
+        }
+        if (inView) {
+          promoteDynamic = true;
+        }
+      }
+
       const ratio = r.amount / Math.max(1, r.maxAmount);
       const stage = ratio > 0.62 ? 0 : ratio > 0.28 ? 1 : 2;
 
-      if (isStaticKind && !isFalling && !isShuddering) {
+      if (isStaticKind && !promoteDynamic) {
         staticCount++;
         const code = (r.id * 17 + stage * 5 + (showLog ? 3 : 0)) | 0;
         sigA = Math.imul(sigA ^ code, 16777619) | 0;
@@ -605,10 +621,11 @@ export class Props3DManager {
       }
     }
 
-    // Rebuild GPU InstancedMesh batches ONLY when static resource composition changes!
+    // Rebuild GPU InstancedMesh batches ONLY when static resource composition changes (throttled to ~1.5 Hz under 800-villager logging!)
     const nextSig = `${preset}|${mapW}x${mapH}|${staticCount}|${sigA}|${sigB}`;
-    if (nextSig !== this.lastStaticSig) {
+    if (nextSig !== this.lastStaticSig && (this.lastStaticSig === '' || animTime - this.lastStaticRebuildAt >= 0.65)) {
       this.lastStaticSig = nextSig;
+      this.lastStaticRebuildAt = animTime;
       this.rebuildStaticInstancedBatches(resources, preset, terrain3d, simTime, mapW, mapH);
     }
   }
